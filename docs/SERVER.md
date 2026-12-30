@@ -23,10 +23,31 @@ in place of `YOUR-SERVER`, and paste the line under "Server" in Bloodshare on ev
 - `server.key` is what computers recognise the server by. Keep it secret and back it up. If it is
   lost, every computer needs a new server line.
 - `ids.txt` says which ID belongs to which key. If it is lost, every computer gets a new ID.
+- `aliases.txt` says which name belongs to which ID. The first who asks for a name gets it. To take
+  one back, stop the server and delete its line.
+- `release` is the newest Bloodshare, for those who have an older one. It may be missing.
+
+## Hand out new versions
+
+The programs take a new version only with the signature of your release key, so somebody who breaks
+into the server cannot put a program on your computers. Whoever has that key can: keep it on another
+machine, with a copy in a safe place. A program knows its key from when it was built, so a lost key
+means installing by hand once more.
+
+1. Once, make the key: `cargo run --release -p bloodshare-server --bin bloodshare-release -- new-key release.key`.
+   It prints a line `BLOODSHARE_RELEASE_KEY=…`.
+2. Raise `version` in `Cargo.toml`, and build with that line in the environment:
+   `cargo build --release -p bloodshare`.
+3. Sign it: `bloodshare-release sign release.key 0.2.0 bloodshare.exe bloodshare_core.dll release`.
+   The version must be the one in `Cargo.toml`.
+4. Copy the file `release` into the server's data folder under another name, and then rename it, so
+   that nobody gets half of it. The server need not be restarted.
+
+Bloodshare asks when it starts and once a day, and shows a button.
 
 ## Limits
 
 One network may hold 64 lines open, start 120 a minute, make 30 calls a minute and get 20 new IDs
-an hour. The server holds 4096 lines in all. Anyone who can reach the server can get an ID; to be
+an hour, and fetch 60 new versions an hour. The server holds 4096 lines in all. Anyone who can reach the server can get an ID; to be
 let in to a computer, they still need the person there to accept, or that computer's password if
 it has one.

@@ -431,7 +431,8 @@ impl Files {
     fn forbid(&mut self, job: &Job) {
         self.outgoing.clear();
         self.incoming.clear();
-        let why = "The other computer does not allow files.".to_owned();
+        let why =
+            "The other computer does not allow files, or nobody is signed in there.".to_owned();
         match job {
             Job::Heard(Message::ListFolder { path }) => self.show(path, Vec::new(), Some(why)),
             Job::Heard(

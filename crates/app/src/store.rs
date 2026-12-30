@@ -1,14 +1,28 @@
 //! What stays on this computer between runs: its own key, the keys of computers it knows, the
-//! server, and who may come in.
+//! server, and who may come in. An installed Bloodshare has a second store, for the computer.
 
 use bloodshare_session::Access;
-use bloodshare_wire::{Identity, PeerKey, ServerAddress};
+use bloodshare_wire::{Alias, DeviceId, Identity, PeerKey, ServerAddress};
 use std::error::Error;
 use std::path::PathBuf;
 use std::{env, fs, io};
 
+#[derive(Clone)]
 pub(crate) struct Store {
     folder: PathBuf,
+    /// Belongs to the computer and not to a person. Its folder is closed to them.
+    of_computer: bool,
+}
+
+/// Another computer that was looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Contact {
+    /// As in the list of known keys.
+    pub(crate) computer: String,
+    /// When the last session opened, in seconds since 1970.
+    pub(crate) last: u64,
+    /// What the person here calls it. It may be empty.
+    pub(crate) name: String,
 }
 
 impl Store {
@@ -19,7 +33,51 @@ impl Store {
 
     pub(crate) fn at(folder: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&folder)?;
-        Ok(Self { folder })
+        let of_computer = false;
+        Ok(Self {
+            folder,
+            of_computer,
+        })
+    }
+
+    /// The name of the folder of [`Self::of_computer`], beside the installed program.
+    pub(crate) const OF_COMPUTER: &str = "data";
+
+    /// The installation makes its folder.
+    pub(crate) fn of_computer() -> Result<Self, String> {
+        Ok(Self {
+            folder: bloodshare_host::program_folder()?.join(Self::OF_COMPUTER),
+            of_computer: true,
+        })
+    }
+
+    /// Takes the key and the settings of `other`, unless there is a key here already.
+    pub(crate) fn take_over(&self, other: &Self) -> Result<(), Box<dyn Error>> {
+        if self.has_key() {
+            return Ok(());
+        }
+        // The key comes last, so that a try that broke off is made again.
+        self.set_access(&other.access()?)?;
+        self.set_server(other.server()?.as_ref())?;
+        self.set_alias(other.alias().as_ref())?;
+        self.set_identity(&other.identity()?)
+    }
+
+    pub(crate) fn has_key(&self) -> bool {
+        self.folder.join("identity").exists()
+    }
+
+    fn protect(&self, data: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(if self.of_computer {
+            bloodshare_host::protect_for_computer(data)?
+        } else {
+            bloodshare_host::protect(data)?
+        })
+    }
+
+    fn set_identity(&self, me: &Identity) -> Result<(), Box<dyn Error>> {
+        let both = [*me.private(), me.public().0].concat();
+        Ok(self.write("identity", &self.protect(&both)?)?)
     }
 
     /// Made on the first run. A key that is there but cannot be read is an error, never a reason
@@ -35,8 +93,7 @@ impl Store {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let me = Identity::generate()?;
-                let both = [*me.private(), me.public().0].concat();
-                self.write("identity", &bloodshare_host::protect(&both)?)?;
+                self.set_identity(&me)?;
                 Ok(me)
             }
             Err(e) => Err(e.into()),
@@ -123,7 +180,7 @@ impl Store {
     }
 
     pub(crate) fn set_access(&self, access: &Access) -> Result<(), Box<dyn Error>> {
-        let hidden = bloodshare_host::protect(&access.to_bytes()?)?;
+        let hidden = self.protect(&access.to_bytes()?)?;
         Ok(self.write("access", &hidden)?)
     }
 
@@ -139,6 +196,49 @@ impl Store {
     pub(crate) fn set_server(&self, server: Option<&ServerAddress>) -> io::Result<()> {
         let text = server.map(ToString::to_string).unwrap_or_default();
         self.write("server.txt", text.as_bytes())
+    }
+
+    /// The name that this computer has at its server, as far as it is known here.
+    pub(crate) fn alias(&self) -> Option<Alias> {
+        Alias::parse(&fs::read_to_string(self.folder.join("alias.txt")).ok()?)
+    }
+
+    pub(crate) fn set_alias(&self, alias: Option<&Alias>) -> io::Result<()> {
+        let text = alias.map(ToString::to_string).unwrap_or_default();
+        self.write("alias.txt", text.as_bytes())
+    }
+
+    /// The last ID that the server gave, for the command line.
+    pub(crate) fn id(&self) -> Option<String> {
+        let text = fs::read_to_string(self.folder.join("id.txt")).ok()?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub(crate) fn set_id(&self, id: Option<DeviceId>) -> io::Result<()> {
+        let text = id.map(|i| i.to_string()).unwrap_or_default();
+        self.write("id.txt", text.as_bytes())
+    }
+
+    pub(crate) fn contacts(&self) -> io::Result<Vec<Contact>> {
+        let read = |(computer, rest): (String, String)| {
+            let (last, name) = rest.split_once(' ')?;
+            Some(Contact {
+                computer,
+                last: last.parse().ok()?,
+                name: name.to_owned(),
+            })
+        };
+        Ok(self
+            .pairs("computers.txt")?
+            .into_iter()
+            .filter_map(read)
+            .collect())
+    }
+
+    pub(crate) fn set_contacts(&self, list: &[Contact]) -> io::Result<()> {
+        let pair = |c: &Contact| (c.computer.clone(), format!("{} {}", c.last, c.name));
+        let pairs: Vec<_> = list.iter().map(pair).collect();
+        self.write_pairs("computers.txt", &pairs)
     }
 }
 
@@ -175,10 +275,35 @@ mod tests {
         store.set_server(None).unwrap();
         assert_eq!(store.server().unwrap(), None);
 
+        let contact = |computer: &str, name: &str| Contact {
+            computer: computer.into(),
+            last: 7,
+            name: name.into(),
+        };
+        let list = [contact(a, "Mother's desk"), contact(b, "")];
+        store.set_contacts(&list).unwrap();
+        assert_eq!(store.contacts().unwrap(), list);
+
         let mut access = store.access().unwrap();
         access.put(key, "Desk".into(), true);
         store.set_access(&access).unwrap();
         assert!(store.access().unwrap().list[0].blocked);
+
+        let alias = Alias::parse("front-desk");
+        store.set_alias(alias.as_ref()).unwrap();
+        let computer = Store {
+            folder: folder.join("data"),
+            of_computer: true,
+        };
+        fs::create_dir_all(&computer.folder).unwrap();
+        computer.take_over(&store).unwrap();
+        assert_eq!(computer.identity().unwrap().public(), key);
+        assert_eq!(computer.alias(), alias);
+        assert!(computer.access().unwrap().list[0].blocked);
+        store.set_alias(None).unwrap();
+        computer.take_over(&store).unwrap();
+        assert_eq!(computer.alias(), alias, "it has its own settings by now");
+
         fs::write(store.access_file(), b"damaged").unwrap();
         assert!(store.access().is_err(), "a lost block list must be noticed");
 

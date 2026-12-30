@@ -2,9 +2,10 @@
 
 use crate::host::{Host, HostEvent, Shared};
 use bloodshare_wire::{
-    DeviceId, Error, FromServer, Identity, Opened, PATIENCE, PeerKey, Purpose, ServerAddress,
-    Ticket, ToServer, Until, connect,
+    Alias, DeviceId, Error, FromServer, Identity, MAX_RELEASE, Opened, PATIENCE, PeerKey, Purpose,
+    ServerAddress, Ticket, ToServer, Until, Version, connect,
 };
+use std::fmt;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
@@ -107,23 +108,41 @@ fn dial(server: &ServerAddress, me: &Identity, place: &Place) -> Result<Option<W
 
 const TOO_MANY: &str = "Too many tries from this network. Wait a few minutes.";
 
-/// Opens a channel to the computer with this ID: directly if it is in the same network, and
+/// A computer as the server knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Who {
+    Id(DeviceId),
+    Alias(Alias),
+}
+
+impl fmt::Display for Who {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Alias(alias) => alias.fmt(f),
+        }
+    }
+}
+
+/// Opens a channel to this computer: directly if it is in the same network, and
 /// through the server if not. `None` when `place` was closed.
 pub(crate) fn find(
     server: &ServerAddress,
     me: &Identity,
-    id: DeviceId,
+    who: &Who,
     place: &Place,
 ) -> Result<Option<Way>, String> {
     let words = |e: Error| e.to_string();
-    let away = || format!("{id} is not online.");
+    let away = || format!("{who} is not online.");
+    let call = match who.clone() {
+        Who::Id(id) => ToServer::Call { id },
+        Who::Alias(alias) => ToServer::CallAlias { alias },
+    };
     let Some((stream, (_, mut sender, mut receiver))) = dial(server, me, place)? else {
         return Ok(None);
     };
     let mut limited = Until::patient(&stream);
-    sender
-        .send(&mut limited, &ToServer::Call { id })
-        .map_err(words)?;
+    sender.send(&mut limited, &call).map_err(words)?;
     let (key, near) = match receiver.receive(&mut limited).map_err(words)? {
         FromServer::Found { key, near } => (PeerKey(key), near),
         FromServer::Unavailable => return Err(away()),
@@ -164,7 +183,24 @@ fn connect_near(address: SocketAddr, me: &Identity) -> Option<Way> {
 }
 
 /// Keeps this computer reachable through the server. Dropping it goes offline.
-pub struct Online(Place);
+pub struct Online(Place, Orders);
+
+/// What to say to the server besides that this computer is still there. `None` while the line is
+/// not open.
+type Orders = Arc<Mutex<Option<mpsc::Sender<Option<Alias>>>>>;
+
+impl Online {
+    /// Asks the server for this name, or gives the name back. The answer comes as
+    /// [`HostEvent::Alias`].
+    pub fn set_alias(&self, alias: Option<Alias>) -> Result<(), String> {
+        let orders = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = orders
+            .as_ref()
+            .ok_or("There is no line to the server now.")?;
+        line.send(alias)
+            .map_err(|_| "The line to the server just broke.".into())
+    }
+}
 
 impl Drop for Online {
     fn drop(&mut self) {
@@ -178,11 +214,14 @@ impl Host {
     pub fn go_online(&self, server: ServerAddress, near: Option<SocketAddr>) -> Online {
         let place = Place::default();
         let (shared, here) = (self.shared.clone(), place.clone());
+        let orders = Orders::default();
+        let to_line = orders.clone();
         std::thread::spawn(move || {
             let mut wait = FIRST_WAIT;
             loop {
                 let mut was_online = false;
-                let ended = stay(&shared, &server, near, &here, &mut was_online);
+                let ended = stay(&shared, &server, near, &here, &to_line, &mut was_online);
+                *to_line.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 if here.is_closed() {
                     return;
                 }
@@ -197,7 +236,7 @@ impl Host {
                 wait = (2 * wait).min(LAST_WAIT);
             }
         });
-        Online(place)
+        Online(place, orders)
     }
 }
 
@@ -207,6 +246,7 @@ fn stay(
     server: &ServerAddress,
     near: Option<SocketAddr>,
     place: &Place,
+    orders: &Orders,
     was_online: &mut bool,
 ) -> String {
     let mut run = || -> Result<(), String> {
@@ -229,19 +269,40 @@ fn stay(
             .and_then(|()| stream.set_write_timeout(Some(PATIENCE)))
             .map_err(|e| e.to_string())?;
         std::thread::scope(|scope| {
-            let (stop, stopped) = mpsc::channel::<()>();
+            let (tell, told) = mpsc::channel();
+            let (asked, answers) = mpsc::channel();
+            *orders.lock().unwrap_or_else(PoisonError::into_inner) = Some(tell);
             let stream = &*stream;
             scope.spawn(move || {
-                while stopped.recv_timeout(PING) == Err(mpsc::RecvTimeoutError::Timeout) {
+                loop {
+                    let word = match told.recv_timeout(PING) {
+                        Ok(alias) => {
+                            asked.send(alias.clone()).ok();
+                            ToServer::SetAlias { alias }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => ToServer::Ping,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
                     // The loop below notices a line that broke.
-                    sender.send(&mut &*stream, &ToServer::Ping).ok();
+                    sender.send(&mut &*stream, &word).ok();
                 }
             });
-            // Dropped at the end of the loop below, however it ends.
-            let _stop = stop;
+            // Ends the thread above at the end of the loop below, however it ends.
+            let _stop = Silence(orders);
             loop {
                 match receiver.receive(&mut &*stream).map_err(words)? {
                     FromServer::Pong => {}
+                    // Answers come in the order of the questions.
+                    answer @ (FromServer::AliasSet(_) | FromServer::TooMany) => {
+                        let alias = answers.try_recv().map_err(|_| words(Error::Malformed))?;
+                        (shared.events)(HostEvent::Alias(match answer {
+                            FromServer::AliasSet(true) => Ok(alias),
+                            FromServer::AliasSet(false) => {
+                                Err("Another computer has this name.".into())
+                            }
+                            _ => Err(TOO_MANY.into()),
+                        }));
+                    }
                     FromServer::Incoming { ticket } => {
                         let (server, me) = (server.clone(), shared.me.clone());
                         shared.serve(move || Ok((pick_up(&server, &me, ticket)?, None)));
@@ -252,6 +313,66 @@ fn stay(
         })
     };
     run().err().unwrap_or_default()
+}
+
+struct Silence<'a>(&'a Orders);
+
+impl Drop for Silence<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// The version of Bloodshare that the server hands out, if it does.
+pub fn newest(server: &ServerAddress, me: &Identity) -> Result<Option<Version>, String> {
+    Ok(ask_release(server, me)?.map(|(version, ..)| version))
+}
+
+type Offer = (Version, usize, Way);
+
+fn ask_release(server: &ServerAddress, me: &Identity) -> Result<Option<Offer>, String> {
+    let words = |e: Error| e.to_string();
+    let dialled = dial(server, me, &Place::default())?;
+    let (stream, (key, mut sender, mut receiver)) = dialled.ok_or("closed")?;
+    let mut limited = Until::patient(&stream);
+    sender
+        .send(&mut limited, &ToServer::AskRelease)
+        .map_err(words)?;
+    match receiver.receive(&mut limited).map_err(words)? {
+        FromServer::Release { version, size } => {
+            let way = (stream, (key, sender, receiver));
+            Ok(Some((version, size as usize, way)))
+        }
+        FromServer::Unavailable => Ok(None),
+        FromServer::TooMany => Err(TOO_MANY.into()),
+        _ => Err(Error::Malformed.to_string()),
+    }
+}
+
+/// Fetches the newest version. Whoever uses it checks the signature first.
+pub fn fetch_release(server: &ServerAddress, me: &Identity) -> Result<Vec<u8>, String> {
+    let words = |e: Error| e.to_string();
+    let offer = ask_release(server, me)?.ok_or("The server has no new version.")?;
+    let (_, size, (stream, (_, mut sender, mut receiver))) = offer;
+    if size > MAX_RELEASE {
+        return Err("The new version is far too large.".into());
+    }
+    sender
+        .send(&mut Until::patient(&stream), &ToServer::GetRelease)
+        .map_err(words)?;
+    let mut file = Vec::new();
+    while file.len() < size {
+        // Each part has its own time, so that a slow line is fine and a dead one is not.
+        match receiver
+            .receive(&mut Until::patient(&stream))
+            .map_err(words)?
+        {
+            FromServer::ReleasePart { data } if !data.is_empty() => file.extend(data),
+            FromServer::TooMany => return Err(TOO_MANY.into()),
+            _ => return Err(Error::Malformed.to_string()),
+        }
+    }
+    Ok(file)
 }
 
 fn pick_up(

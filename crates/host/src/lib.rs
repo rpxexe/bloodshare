@@ -4,26 +4,42 @@
 mod capture;
 mod clipboard;
 mod codec;
+mod desktop;
 mod disk;
 mod input;
 mod keys;
 mod overlay;
+mod person;
 mod picture_file;
+mod pipe;
 mod record;
 mod secret;
+mod service;
+mod setup;
 mod sound;
 mod system;
 
 pub use capture::{Display, Screen, displays};
 pub use clipboard::{Clipboard, MAX_CLIPBOARD};
 pub use codec::{Decoder, Encoder, Packet};
+pub use desktop::become_agent;
 pub use disk::{drives, move_new, recycle};
 pub use input::Input;
 pub use keys::KeyGrab;
 pub use overlay::{Board, Curtain};
+pub use person::{
+    RECYCLE, Started, act_as_person, attach_console, attention, is_at_screen, is_other_account,
+    is_signed_in, recycle_for_person, start_as_admin, start_for_person, tell, wait_for_end_of,
+};
 pub use picture_file::save_png;
+pub use pipe::{Pipe, PipeListener, is_admin};
 pub use record::Recorder;
-pub use secret::{protect, unprotect};
+pub use secret::{protect, protect_for_computer, unprotect};
+pub use service::{AGENT, is_installed, is_running, run as run_service};
+pub use setup::{
+    make_private_folder, program_folder, register, replace_files, start_service, stop_service,
+    sweep, unregister,
+};
 pub use sound::{Listener, MAX_SOUND, Speaker, pack, unpack};
 pub use system::{adapters, information, lock, restart, wake};
 

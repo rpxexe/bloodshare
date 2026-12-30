@@ -4,9 +4,10 @@
 use super::{TransferState as State, *};
 use bloodshare_server::Server;
 use bloodshare_wire::{
-    DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
+    Alias, DeviceId, Identity, Message, PeerKey, Permissions, Quality, Release, ReleaseKey, Secret,
+    ServerAddress, Version,
 };
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -44,12 +45,13 @@ fn rig() -> Rig {
         Arc::new(move |e| {
             event.send(e).ok();
         }),
-        Arc::new(move |_, _| {
+        Arc::new(move |_, _, _| {
             let did = did.clone();
             Box::new(move |m| {
                 did.send(m.clone()).ok();
             })
         }),
+        false,
     );
     host.listen(listener);
     Rig {
@@ -256,15 +258,22 @@ impl Rig {
     }
 }
 
+impl From<DeviceId> for Who {
+    fn from(id: DeviceId) -> Self {
+        Self::Id(id)
+    }
+}
+
 /// Also gives the key that the viewer was shown.
 fn call(
     server: ServerAddress,
-    id: DeviceId,
+    who: impl Into<Who>,
 ) -> (Viewer, mpsc::Receiver<ViewerEvent>, mpsc::Receiver<PeerKey>) {
+    let who = who.into();
     let (event, events) = mpsc::channel();
     let (show, shown) = mpsc::channel();
     let v = Viewer::connect(
-        Target::Id(server, id),
+        Target::Server(server, who),
         Arc::new(Identity::generate().unwrap()),
         "Desk".into(),
         move |key| {
@@ -293,6 +302,77 @@ fn a_call_by_id_goes_through_the_server_when_there_is_no_direct_way() {
     assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
     rig.host.end_session();
     wait(&seen, "end", |e| matches!(e, ViewerEvent::Ended));
+}
+
+#[test]
+fn a_computer_is_called_by_its_name_once_the_server_gave_it_one() {
+    let (hub, rig, other) = (hub("alias"), rig(), rig());
+    let (online, _) = rig.online(&hub, Some(rig.address));
+    let (second, _) = other.online(&hub, None);
+    let desk = Alias::parse("Front-Desk").unwrap();
+    let answer = |rig: &Rig| match rig.events.recv_timeout(LONG).unwrap() {
+        HostEvent::Alias(a) => a,
+        _ => panic!("expected a word about the name"),
+    };
+    let (_v, events, _) = call(hub.address.clone(), Who::Alias(desk.clone()));
+    assert!(matches!(
+        events.recv_timeout(LONG),
+        Ok(ViewerEvent::Failed(_))
+    ));
+    online.set_alias(Some(desk.clone())).unwrap();
+    assert_eq!(answer(&rig), Ok(Some(desk.clone())));
+    second.set_alias(Some(desk.clone())).unwrap();
+    assert!(answer(&other).is_err(), "it is taken");
+    let (_v, _seen, _) = call(hub.address.clone(), Who::Alias(desk.clone()));
+    assert_eq!(rig.asked().name, "Desk");
+    online.set_alias(None).unwrap();
+    while !matches!(
+        rig.events.recv_timeout(LONG).unwrap(),
+        HostEvent::Alias(Ok(None))
+    ) {}
+    second.set_alias(Some(desk.clone())).unwrap();
+    assert_eq!(answer(&other), Ok(Some(desk)));
+}
+
+#[test]
+fn the_server_hands_out_a_release_and_none_when_it_has_none() {
+    let hub = hub("release");
+    let me = Identity::generate().unwrap();
+    assert_eq!(newest(&hub.address, &me), Ok(None));
+    assert!(fetch_release(&hub.address, &me).is_err());
+    let release = Release {
+        version: Version(9, 1, 0),
+        program: (0..200_000).map(|i| i as u8).collect(),
+        library: vec![1; 10],
+    };
+    std::fs::write(hub.folder.join("release"), release.sign(&[5; 32]).unwrap()).unwrap();
+    assert_eq!(newest(&hub.address, &me), Ok(Some(release.version)));
+    let file = fetch_release(&hub.address, &me).unwrap();
+    let key = ReleaseKey::from_hex(&Release::public_key(&[5; 32])).unwrap();
+    assert_eq!(Release::open(&file, &key).unwrap(), release);
+}
+
+#[test]
+fn a_computer_is_found_in_the_network_unless_it_hides() {
+    let rig = rig();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = socket.local_addr().unwrap();
+    let port = rig.address.port();
+    rig.host.be_found(socket, "Desk".into(), port);
+    let key = rig.host.shared.me.public();
+    let found = nearby::ask(to, None).unwrap();
+    let one = Nearby {
+        key,
+        name: "Desk".into(),
+        address: rig.address,
+    };
+    assert_eq!(found, [one]);
+    assert_eq!(nearby::ask(to, Some(key)).unwrap(), [], "that is this one");
+    rig.host.set_access(Access {
+        hidden: true,
+        ..Access::default()
+    });
+    assert_eq!(nearby::ask(to, None).unwrap(), []);
 }
 
 #[test]
@@ -836,6 +916,7 @@ fn locking_drawing_and_hiding_need_their_own_permission() {
     };
     let all = [
         (draw, 0),
+        (Message::SecureAttention, 0),
         (Message::SetPrivacy { on: true }, 7),
         (Message::Lock, 6),
         (Message::Restart, 6),
@@ -863,7 +944,11 @@ fn an_expected_computer_comes_in_once_without_a_question() {
     let mut closed = Access::closed();
     closed.only_listed = true;
     rig.host.set_access(closed);
-    rig.host.expect(friend.public(), Permissions::LOOK);
+    let look = Grant {
+        permissions: Permissions::LOOK,
+        as_person: false,
+    };
+    rig.host.expect(friend.public(), look);
     let (_stranger, seen) = rig.viewer();
     wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
     let (viewer, seen) = rig.viewer_as(copy());
@@ -880,4 +965,111 @@ fn an_expected_computer_comes_in_once_without_a_question() {
     ) {}
     let (_again, seen) = rig.viewer_as(copy());
     wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
+}
+
+#[test]
+fn each_side_learns_the_key_that_the_other_shows_in_its_other_part() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let [before, later, viewers] = [1, 2, 3].map(|n| PeerKey([n; 32]));
+    rig.host.set_other_key(before);
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::LOOK);
+    wait(
+        &seen,
+        "the key",
+        |e| matches!(e, ViewerEvent::OtherKey(k) if *k == before),
+    );
+    rig.host.set_other_key(later);
+    wait(
+        &seen,
+        "the new key",
+        |e| matches!(e, ViewerEvent::OtherKey(k) if *k == later),
+    );
+    viewer.send(Message::SwitchSides { id: None });
+    viewer.send(Message::OtherKey { key: viewers });
+    viewer.send(Message::SwitchSides { id: Some(7) });
+    let mut offers = Vec::new();
+    while offers.len() < 2 {
+        if let HostEvent::SwitchSides { id, key } = rig.events.recv_timeout(LONG).unwrap() {
+            offers.push((id, key));
+        }
+    }
+    assert_eq!(offers, [(None, None), (Some(7), Some(viewers))]);
+}
+
+#[test]
+fn a_guest_let_in_by_a_person_gets_no_more_rights_than_that_person() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (event, events) = mpsc::channel();
+    // The real hands, which must not touch the mouse here.
+    let host = Host::for_system(
+        Arc::new(Identity::generate().unwrap()),
+        Access::default(),
+        move |e| {
+            event.send(e).ok();
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    host.listen(listener);
+    let (_, done) = mpsc::channel();
+    let rig = Rig {
+        host,
+        events,
+        done,
+        address,
+    };
+    let (viewer, seen) = rig.viewer();
+    rig.asked().grant(Grant {
+        permissions: Permissions::ALL,
+        as_person: true,
+    });
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    viewer.send(Message::SecureAttention);
+    wait(
+        &seen,
+        "a refusal",
+        |e| matches!(e, ViewerEvent::Notice(t) if t.contains("administrator")),
+    );
+    viewer.send(MOVE);
+    let hands = || loop {
+        if let HostEvent::Hands(m) = rig.events.recv_timeout(LONG).unwrap() {
+            return m;
+        }
+    };
+    assert_eq!(hands(), Some(MOVE));
+    rig.host.allow(Permissions::LOOK);
+    assert_eq!(hands(), None, "what is held is let go");
+}
+
+#[test]
+fn a_guest_who_never_stops_talking_does_not_keep_the_place() {
+    use bloodshare_wire::{Purpose, connect};
+    use std::io::Write;
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let mut stream = std::net::TcpStream::connect(rig.address).unwrap();
+    let me = Identity::generate().unwrap();
+    let (_, mut sender, _receiver) = connect(&mut stream, &me, Purpose::Session).unwrap();
+    let ask = Message::Ask {
+        name: "Drip".into(),
+    };
+    sender.send(&mut stream, &ask).unwrap();
+    rig.asked().accept(Permissions::LOOK);
+    assert!(matches!(
+        rig.events.recv_timeout(LONG),
+        Ok(HostEvent::Opened { .. })
+    ));
+    // The beginning of a long packet, of which a byte comes now and then.
+    stream.write_all(&[0xFF, 0xFF]).unwrap();
+    std::thread::spawn(move || {
+        while stream.write_all(&[0]).is_ok() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    rig.host.end_session();
+    let closed = rig.events.recv_timeout(Duration::from_secs(5));
+    assert!(matches!(closed, Ok(HostEvent::Closed { .. })));
 }

@@ -1,5 +1,7 @@
 //! What the window shows. The colours are those of `docs/PLAN.md`; ornaments come with the theme.
 
+use crate::computers::computers;
+use crate::install::VERSION;
 use crate::tools::{Side, guest_bar, guest_chat, panel_of, session_bar};
 use crate::{Looking, State, access, label};
 use bloodshare_wire::{Button, Message, Permissions};
@@ -109,21 +111,57 @@ fn home(s: &State) -> El {
         (None, Ok(a)) => own.child(big(a.to_string())),
         (None, Err(why)) => own.child(line(why.clone())),
     };
-    if let Some(o) = &s.own {
+    if let (Some(alias), Some(_)) = (&s.alias, id) {
+        own = own.child(line(format!("At this server also {alias}")));
+    }
+    if let Some(key) = s.key() {
         own = own
-            .child(line(format!("Key {}", o.me.public())))
+            .child(line(format!("Key {key}")))
             .child(
                 row().child(button("access", "Who may come in", sunk(), |s| {
                     s.page.open = true;
                 })),
             );
     }
+    if let Some(v) = s.newer.filter(|_| s.looking.is_none()) {
+        let words = format!("Version {v} of Bloodshare is there. This one is {VERSION}.");
+        page = page.child(
+            card()
+                .key("newer")
+                .w_full()
+                .child(line(words))
+                .child(row().child(placing(s, "update", "Get it", State::update))),
+        );
+    }
     page = page.child(row().w_full().gap(20.0).child(own).child(other(s)));
     // A question comes first, and the window may have no room for both.
     if s.own.is_some() && s.request.is_none() && s.changed.is_none() && s.looking.is_none() {
-        page = page.child(server(s));
+        page = page.child(computers(s)).child(server(s));
+        page = page.children((!s.is_installed()).then(|| installing(s)));
     }
     page
+}
+
+/// A button for something that puts a program in its place.
+fn placing(s: &State, key: &str, words: &str, act: fn(&mut State)) -> El {
+    if s.placing {
+        return line("This takes a moment. Windows may ask you to allow it.".into());
+    }
+    button(key, words, sunk(), act)
+}
+
+fn installing(s: &State) -> El {
+    card()
+        .key("installing")
+        .w_full()
+        .child(text("Install").font(HEAD).color(ink()))
+        .child(line(
+            "Installed, this computer can be reached while nobody is signed in, also when this \
+             window is closed. Guests with the password can then use the sign-in page, \
+             Ctrl+Alt+Del and programs that run as administrator."
+                .into(),
+        ))
+        .child(row().child(placing(s, "install", "Install", State::install)))
 }
 
 fn server(s: &State) -> El {
@@ -131,6 +169,11 @@ fn server(s: &State) -> El {
         .w_full()
         .child(text("Server").font(HEAD).color(ink()));
     let Some(server) = &s.server else {
+        if !s.may_set() {
+            return card.child(line(
+                "None is set. An administrator can set one, under \"Who may come in\".".into(),
+            ));
+        }
         return card
             .child(line(
                 "With a server, others reach this computer by an ID from anywhere. \
@@ -153,11 +196,11 @@ fn server(s: &State) -> El {
             );
     };
     let state = match &server.id {
-        _ if s.host.is_none() => "Used to call others. This computer cannot be called.",
+        _ if s.desk.is_none() => "Used to call others. This computer cannot be called.",
         Ok(_) => "Connected.",
         Err(why) => why,
     };
-    card.child(
+    let card = card.child(
         row()
             .w_full()
             .gap(12.0)
@@ -167,9 +210,50 @@ fn server(s: &State) -> El {
                     .w(0.0)
                     .grow(1.0),
             )
-            .child(button("no-server", "Remove", sunk(), |s| {
-                s.server_line = rune::TextEdit::default();
-                s.save_server();
+            .children(s.may_set().then(|| {
+                button("no-server", "Remove", sunk(), |s| {
+                    s.server_line = rune::TextEdit::default();
+                    s.save_server();
+                })
+            })),
+    );
+    if !s.may_set() || server.id.is_err() {
+        return card;
+    }
+    if let Some(alias) = &s.alias {
+        return card.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    line(format!("Others also reach this computer as {alias}."))
+                        .w(0.0)
+                        .grow(1.0),
+                )
+                .child(button("no-alias", "Give the name back", sunk(), |s| {
+                    s.save_alias(String::new());
+                })),
+        );
+    }
+    card.child(line(
+        "A name is easier to remember than the ID. Others at this server can connect with it."
+            .into(),
+    ))
+    .child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(
+                field(&s.alias_line, "Name for this computer", "front-desk")
+                    .key("alias")
+                    .w(0.0)
+                    .grow(1.0)
+                    .on_edit(|s: &mut State| &mut s.alias_line)
+                    .on_submit(|s: &mut State, _| s.save_alias(s.alias_line.text.to_string())),
+            )
+            .child(button("save-alias", "Take this name", sunk(), |s| {
+                s.save_alias(s.alias_line.text.to_string());
             })),
     )
 }
@@ -227,12 +311,14 @@ pub(crate) fn urgent(s: &State, mut page: El) -> El {
                 .child(
                     row()
                         .gap(12.0)
-                        .child(button("block", "Block", sunk(), |s| {
-                            if let Some(r) = &s.request {
-                                let (key, name) = (r.key, r.name.clone());
-                                s.change_access(|a| a.put(key, name, true));
-                            }
-                            s.answer(None);
+                        .children(s.may_set().then(|| {
+                            button("block", "Block", sunk(), |s| {
+                                if let Some(r) = &s.request {
+                                    let (key, name) = (r.key, r.name.clone());
+                                    s.change_access(|a| a.put(key, name, true));
+                                }
+                                s.answer(None);
+                            })
                         }))
                         .child(button("refuse", "Refuse", sunk(), |s| s.answer(None)))
                         .child(button("look", "Let them look", sunk(), |s| {
@@ -311,10 +397,20 @@ fn other(s: &State) -> El {
         if let (true, Some(code)) = (l.asking, l.password_opens) {
             other = other.child(unlock(l, code));
         }
-        return other.child(row().child(button("stop", "Cancel", sunk(), |s| s.looking = None)));
+        return other.child(row().child(button("stop", "Cancel", sunk(), |s| {
+            (s.looking, s.returning) = (None, None);
+        })));
     }
-    let hint = "ID, or address such as 192.168.1.20";
-    let field = field(&s.target, "ID or address of the other computer", hint)
+    if let Some(r) = &s.returning {
+        return other
+            .child(line(format!("Waiting for {}.", label(&r.target))))
+            .child(row().child(button("stop", "Cancel", sunk(), |s| {
+                s.returning = None;
+                s.notice.clear();
+            })));
+    }
+    let hint = "ID, name, or address such as 192.168.1.20";
+    let field = field(&s.target, "ID, name or address of the other computer", hint)
         .key("target")
         .w_full()
         .on_edit(|s: &mut State| &mut s.target)

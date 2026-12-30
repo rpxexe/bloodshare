@@ -10,7 +10,7 @@ do not interoperate.
 |---|---|---|
 | `core/` | Blood | Rules and state: sessions, permissions, address book, settings. No network access. |
 | `crates/app/` | Rust, Rune | Windows, pages, session view |
-| `crates/theme/` | Rust, Rune | Bloodshare's own colours, type, ornaments and controls |
+| `crates/theme/` | Rust, Rune | Bloodshare's own colours, type, ornaments and controls. Not built yet: the basic colours are in `crates/app/src/view.rs` |
 | `crates/host/` | Rust | Screen capture, video codec, input, clipboard, audio, files, printing, service |
 | `crates/session/` | Rust | One session: the side that is seen, the side that looks, and the link to the rules in `core/` |
 | `crates/wire/` | Rust | Protocol types, encryption, direct and relayed connections |
@@ -75,6 +75,33 @@ do not interoperate.
    anybody has signed in. Remote printing needs a printer driver and is open.
 7. Around it: address book, recent sessions, LAN discovery, aliases, command line, service with
    Ctrl+Alt+Del and elevation, installer, updates.
+   Built 2026-12-30. The service, the installation and Ctrl+Alt+Del have not run yet: they need an
+   administrator, and a computer that may be changed. To try there: install, sign out, connect with
+   the password, sign in, answer an administrator prompt, restart, update, remove.
+   - `bloodshare --install` puts the program and `bloodshare_core.dll` into Program Files. The
+     service keeps one agent, as the system, in the session at the screen. The agent takes the
+     sessions; the window only talks to it over a pipe on which each side checks the other. The
+     agent opens the window when somebody wants in or is in and no window is open.
+   - The settings are then for the whole computer, and only an administrator can change them.
+     Anybody at the screen can accept a guest. Such a guest gets no more than that person has: the
+     window that accepted moves the mouse and keyboard, so Windows bars administrator prompts and
+     programs. Only a guest with the password, or accepted by a window that runs as administrator,
+     gets those, the sign-in page and Ctrl+Alt+Del. Otherwise any program here could let itself in
+     and answer the prompts.
+   - A guest gets at files only with the rights of the person who is signed in, and at none when
+     nobody is. A session ends when that person signs out or another one gets the screen. Remote
+     Desktop sessions are not served.
+   - An installed Bloodshare has two keys: that of the computer, and that of each person who looks
+     at others. Each side tells the other its second key, for switching sides.
+   - The search in the network asks by UDP on port 47820. Names in the answers are only claims. A
+     computer can hide.
+   - Aliases are kept by the server, one for each computer. The names in the list of computers are
+     only for the person who gave them.
+   - A new version comes from the server and counts only with the signature of the release key,
+     which is built into the program and is not on the server. A person has to agree to it. Without
+     a release key at build time there are no updates.
+   - After "Restart" the viewer calls again until the computer is back. The password has to be
+     typed again.
 8. Other systems: Linux and macOS, then Android and iOS.
 
 ## Look

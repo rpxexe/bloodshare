@@ -1,3 +1,4 @@
+use crate::PeerKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -410,6 +411,13 @@ pub enum Message {
     TunnelClose {
         id: u32,
         why: String,
+    },
+    /// Viewer: press Ctrl+Alt+Del, which no program can send as keys.
+    SecureAttention,
+    /// Either side: the key that this computer shows when it takes the other part, the viewer's
+    /// as a host and the host's as a viewer. An installed Bloodshare has two.
+    OtherKey {
+        key: PeerKey,
     },
 }
 

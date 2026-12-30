@@ -13,6 +13,8 @@ const LINES_A_MINUTE: u32 = 120;
 /// Low, because this is also how fast someone can try out IDs.
 const CALLS_A_MINUTE: u32 = 30;
 const NEW_IDS_AN_HOUR: u32 = 20;
+/// Each is many megabytes.
+const DOWNLOADS_AN_HOUR: u32 = 60;
 /// Networks that are remembered before the idle ones are dropped.
 const REMEMBERED: usize = 10_000;
 
@@ -47,6 +49,7 @@ struct Load {
     lines: Count,
     calls: Count,
     ids: Count,
+    downloads: Count,
 }
 
 #[derive(Default)]
@@ -77,8 +80,13 @@ impl Limits {
         let network = network(address);
         let mut all = lock(&self.0);
         if all.networks.len() >= REMEMBERED {
-            all.networks
-                .retain(|_, l| l.open > 0 || l.ids.since.elapsed() < HOUR && l.ids.used > 0);
+            all.networks.retain(|_, l| {
+                let counts = [&l.ids, &l.downloads];
+                l.open > 0
+                    || counts
+                        .iter()
+                        .any(|c| c.since.elapsed() < HOUR && c.used > 0)
+            });
         }
         if all.open >= OPEN_IN_ALL {
             return None;
@@ -88,6 +96,7 @@ impl Limits {
             lines: Count::new(),
             calls: Count::new(),
             ids: Count::new(),
+            downloads: Count::new(),
         });
         if load.open >= OPEN || !load.lines.take(LINES_A_MINUTE, MINUTE) {
             return None;
@@ -115,6 +124,10 @@ impl Place {
 
     pub(crate) fn may_get_id(&self) -> bool {
         self.with(|l| l.ids.take(NEW_IDS_AN_HOUR, HOUR))
+    }
+
+    pub(crate) fn may_download(&self) -> bool {
+        self.with(|l| l.downloads.take(DOWNLOADS_AN_HOUR, HOUR))
     }
 }
 

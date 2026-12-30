@@ -1,24 +1,39 @@
 #![windows_subsystem = "windows"]
 
 mod access;
+mod agent;
+mod command;
+mod computers;
+mod install;
 mod store;
 mod tools;
 mod view;
 
-use bloodshare_host::{Clipboard, KeyGrab};
-use bloodshare_session::{Access, Host, HostEvent, Online, Request, Target, Viewer, ViewerEvent};
+use agent::{Desk, Hello, Line, News, Order, PIPE, Word};
+use bloodshare_host::{Clipboard, KeyGrab, is_running, start_as_admin};
+use bloodshare_session::{
+    Access, Host, HostEvent, Nearby, Online, Request, Target, Viewer, ViewerEvent, Who,
+    fetch_release, newest,
+};
 use bloodshare_wire::{
-    DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
+    Alias, DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
+    Version,
 };
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{AppSpec, NativeSurface, SecretInput, TextEdit, Tx, Waker};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 use store::Store;
 use tools::{Chat, Folder, Guest, Side, Tools};
 
 const PORT: u16 = 47820;
+/// How often a server is asked for a new version.
+const DAY: Duration = Duration::from_secs(24 * 3600);
+/// A computer that restarts is called again this often, and for so long.
+const CALL_AGAIN: Duration = Duration::from_secs(5);
+const RESTARTS: Duration = Duration::from_secs(10 * 60);
 
 enum Event {
     Host(HostEvent),
@@ -27,6 +42,29 @@ enum Event {
     /// The key at an address is not the one known from before.
     KeyChanged(u64, PeerKey),
     KeySeen(u64, PeerKey),
+    /// From the installed Bloodshare.
+    Service(Word),
+    Nearby(Result<Vec<Nearby>, String>),
+    /// The server has a newer Bloodshare.
+    Newer(Version),
+    /// The installation or the new version is in its place, and that program takes over. Or why not.
+    Placed(Result<(), String>),
+    /// Time to call a computer that restarts, if nothing else was called since.
+    Again(u64),
+}
+
+/// The Bloodshare that is installed here, which this window talks to.
+struct Service {
+    key: PeerKey,
+    /// Whether this window may change the settings of the computer.
+    admin: bool,
+}
+
+/// A computer that restarts, and is called until it is back.
+struct Returning {
+    target: Target,
+    key: Option<PeerKey>,
+    until: Instant,
 }
 
 struct State {
@@ -39,9 +77,24 @@ struct State {
     access: Access,
     page: access::Page,
     server_line: TextEdit,
+    /// The name that this computer has at its server.
+    alias: Option<Alias>,
+    alias_line: TextEdit,
+    computers: computers::Computers,
+    /// `None` before the installed Bloodshare said its first word, and when there is none.
+    service: Option<Service>,
+    /// What the command line says to connect to.
+    first: Option<String>,
+    returning: Option<Returning>,
+    newer: Option<Version>,
+    /// The server that is asked for new versions.
+    asked_newer: Option<ServerAddress>,
+    /// While something is installed.
+    placing: bool,
     events: (mpsc::Sender<Event>, mpsc::Receiver<Event>),
     wake: Option<Waker>,
-    host: Option<Host>,
+    /// `None` when others cannot connect here.
+    desk: Option<Desk>,
     request: Option<Request>,
     guest: Option<Guest>,
     /// Whether the window has the attention of the person.
@@ -65,14 +118,15 @@ struct Server {
     /// This computer's ID, or why it has none now.
     id: Result<DeviceId, String>,
     /// `None` when others cannot connect here. Calling others works all the same.
-    _online: Option<Online>,
+    /// Nor when the installed Bloodshare holds the line.
+    online: Option<Online>,
 }
 
 /// How a computer is shown.
 fn label(target: &Target) -> String {
     match target {
         Target::Address(a) => a.ip().to_string(),
-        Target::Id(_, id) => id.to_string(),
+        Target::Server(_, who) => who.to_string(),
     }
 }
 
@@ -80,7 +134,8 @@ fn label(target: &Target) -> String {
 fn file_name(target: &Target) -> String {
     match target {
         Target::Address(a) => a.to_string(),
-        Target::Id(server, id) => format!("{}@{}", id.number(), server.host),
+        Target::Server(server, Who::Id(id)) => format!("{}@{}", id.number(), server.host),
+        Target::Server(server, Who::Alias(alias)) => format!("{alias}@{}", server.host),
     }
 }
 
@@ -89,6 +144,8 @@ struct Looking {
     attempt: u64,
     target: Target,
     key: Option<PeerKey>,
+    /// The key it shows when it looks at us, if that is another one.
+    other_key: Option<PeerKey>,
     /// Set once the other side let us in.
     open: Option<Permissions>,
     asking: bool,
@@ -131,6 +188,7 @@ impl Looking {
             attempt,
             target,
             key: None,
+            other_key: None,
             open: None,
             asking: false,
             password_opens: None,
@@ -222,6 +280,27 @@ fn setup(s: &mut State, wake: Waker) {
         s.address = Err("Off".into());
         return;
     };
+    match own.store.contacts() {
+        Ok(list) => s.computers.list = list,
+        Err(e) => s.notice = format!("The list of computers cannot be read: {e}"),
+    }
+    if let Some(command::Command::Window { target, settings }) =
+        command::parse(std::env::args_os().skip(1))
+    {
+        (s.first, s.page.open) = (target, settings);
+    }
+    if is_running() {
+        let send = s.events.0.clone();
+        let line = Line::open(PIPE, true, Some(own.me.public()), move |w| {
+            let heard = send.send(Event::Service(w)).is_ok();
+            wake();
+            heard
+        });
+        s.desk = Some(Desk::Service(line));
+        return;
+    }
+    install::sweep();
+    s.alias = own.store.alias();
     s.access = own.store.access().unwrap_or_else(|e| {
         s.page.unreadable = true;
         s.notice = format!(
@@ -231,7 +310,7 @@ fn setup(s: &mut State, wake: Waker) {
         );
         Access::closed()
     });
-    match TcpListener::bind(("0.0.0.0", PORT)) {
+    match bind() {
         Ok(listener) => {
             let send = s.events.0.clone();
             let host = Host::new(own.me.clone(), s.access.clone(), move |e| {
@@ -239,7 +318,10 @@ fn setup(s: &mut State, wake: Waker) {
                 wake();
             });
             host.listen(listener);
-            s.host = Some(host);
+            if let Ok(socket) = UdpSocket::bind(("0.0.0.0", PORT)) {
+                host.be_found(socket, s.name.clone(), PORT);
+            }
+            s.desk = Some(Desk::Own(host));
             s.address = own_address().ok_or_else(|| "This computer is not on a network".into());
         }
         Err(e) => s.address = Err(format!("Others cannot connect to this computer: {e}")),
@@ -247,6 +329,23 @@ fn setup(s: &mut State, wake: Waker) {
     match own.store.server() {
         Ok(server) => s.use_server(server),
         Err(e) => s.notice = format!("The server setting cannot be read: {e}"),
+    }
+    s.connect_first();
+}
+
+fn own_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Unnamed computer".into())
+}
+
+/// The Bloodshare that this one takes over from may still hold the port for a moment.
+fn bind() -> std::io::Result<TcpListener> {
+    let since = Instant::now();
+    loop {
+        let bound = TcpListener::bind(("0.0.0.0", PORT));
+        if bound.is_ok() || since.elapsed() > Duration::from_secs(1) {
+            return bound;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -263,15 +362,24 @@ impl State {
     fn new(own: Option<Own>, notice: String) -> Self {
         Self {
             own,
-            name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Unnamed computer".into()),
+            name: own_name(),
             address: Err("Starting".into()),
             server: None,
             access: Access::default(),
             page: access::Page::default(),
             server_line: TextEdit::default(),
+            alias: None,
+            alias_line: TextEdit::default(),
+            computers: computers::Computers::default(),
+            service: None,
+            first: None,
+            returning: None,
+            newer: None,
+            asked_newer: None,
+            placing: false,
             events: mpsc::channel(),
             wake: None,
-            host: None,
+            desk: None,
             request: None,
             guest: None,
             front: Arc::default(),
@@ -280,6 +388,29 @@ impl State {
             attempts: 0,
             changed: None,
             notice,
+        }
+    }
+
+    /// The key that others see when they look at this computer.
+    fn key(&self) -> Option<PeerKey> {
+        let own = self.own.as_ref().map(|o| o.me.public());
+        self.service.as_ref().map(|s| s.key).or(own)
+    }
+
+    fn is_installed(&self) -> bool {
+        matches!(self.desk, Some(Desk::Service(_)))
+    }
+
+    /// Whether the settings of this computer can be changed from this window.
+    fn may_set(&self) -> bool {
+        !self.is_installed() || self.service.as_ref().is_some_and(|s| s.admin)
+    }
+
+    /// Goes where the command line says, once it can be known what is meant.
+    fn connect_first(&mut self) {
+        if let Some(typed) = self.first.take() {
+            self.target = TextEdit::new(typed);
+            self.connect();
         }
     }
 
@@ -292,15 +423,22 @@ impl State {
     /// Says what is wrong when there is none.
     fn typed_target(&mut self) -> Option<Target> {
         let typed = &self.target.text;
-        match (address(typed), DeviceId::parse(typed), &self.server) {
-            (Some(a), ..) => return Some(Target::Address(a)),
-            (_, Some(id), Some(server)) => return Some(Target::Id(server.address.clone(), id)),
-            (_, Some(_), None) => {
-                self.notice = "To connect by ID, set a server first.".into();
+        let known = self.named(typed).and_then(|c| self.target_of(&c.computer));
+        if let Some(target) = known.or_else(|| address(typed).map(Target::Address)) {
+            return Some(target);
+        }
+        let id = DeviceId::parse(typed).map(Who::Id);
+        match (
+            id.or_else(|| Alias::parse(typed).map(Who::Alias)),
+            &self.server,
+        ) {
+            (Some(who), Some(s)) => return Some(Target::Server(s.address.clone(), who)),
+            (Some(_), None) => {
+                self.notice = "To connect by ID or name, set a server first.".into();
             }
-            _ => {
+            (None, _) => {
                 self.notice =
-                    "Type an ID of nine digits, or an address such as 192.168.1.20.".into();
+                    "Type an ID of nine digits, a name, or an address such as 192.168.1.20.".into();
             }
         }
         None
@@ -335,8 +473,18 @@ impl State {
                     .into();
             return;
         }
-        match own.store.set_server(server.as_ref()) {
+        if let Some(Desk::Service(line)) = &self.desk {
+            // The answer has the server in it.
+            line.say(&Order::SetServer(server.map(|s| s.to_string())));
+            self.notice.clear();
+            return;
+        }
+        let saved = own.store.set_server(server.as_ref());
+        // The name was given by the old server.
+        let saved = saved.and_then(|()| own.store.set_alias(None));
+        match saved {
             Ok(()) => {
+                self.alias = None;
                 self.notice.clear();
                 self.use_server(server);
             }
@@ -349,13 +497,204 @@ impl State {
         self.server = server.map(|address| {
             let near = self.address.as_ref().ok();
             let near = near.map(|ip| SocketAddr::new(*ip, PORT));
-            let online = self.host.as_ref();
+            let online = match &self.desk {
+                Some(Desk::Own(h)) => Some(h.go_online(address.clone(), near)),
+                _ => None,
+            };
             Server {
-                _online: online.map(|h| h.go_online(address.clone(), near)),
+                online,
                 address,
                 id: Err("Connecting to the server.".into()),
             }
         });
+        self.ask_newer();
+    }
+
+    /// Asks the server for this name, or gives the one it had back.
+    fn save_alias(&mut self, typed: String) {
+        let alias = Alias::parse(&typed);
+        if alias.is_none() && !typed.trim().is_empty() {
+            self.notice = "A name has 3 to 32 letters, digits and hyphens, and begins with a \
+                           letter."
+                .into();
+            return;
+        }
+        let online = self.server.as_ref().and_then(|s| s.online.as_ref());
+        self.notice.clear();
+        match (&self.desk, online) {
+            (Some(Desk::Service(line)), _) => line.say(&Order::SetAlias(alias)),
+            (_, Some(o)) => {
+                if let Err(e) = o.set_alias(alias) {
+                    self.notice = e;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Asks the server now and once a day whether there is a newer Bloodshare.
+    fn ask_newer(&mut self) {
+        let (Some(server), Some(own), Some(wake)) = (&self.server, &self.own, &self.wake) else {
+            return;
+        };
+        if install::release_key().is_none() || self.asked_newer.as_ref() == Some(&server.address) {
+            return;
+        }
+        self.asked_newer = Some(server.address.clone());
+        let (server, me) = (server.address.clone(), own.me.clone());
+        let (send, wake) = (self.events.0.clone(), wake.clone());
+        std::thread::spawn(move || {
+            loop {
+                // It is only an offer. That there is none now is no news.
+                if let Ok(Some(v)) = newest(&server, &me)
+                    && install::is_newer(v)
+                {
+                    send.send(Event::Newer(v)).ok();
+                    return wake();
+                }
+                std::thread::sleep(DAY);
+            }
+        });
+    }
+
+    /// Does something that takes a while and puts a program in its place, which then takes over.
+    fn place(&mut self, act: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        self.placing = true;
+        self.notice.clear();
+        let send = self.events.0.clone();
+        std::thread::spawn(move || {
+            send.send(Event::Placed(act())).ok();
+            wake();
+        });
+    }
+
+    fn install(&mut self) {
+        self.place(|| as_admin(&[command::INSTALL.as_ref()]));
+    }
+
+    fn update(&mut self) {
+        let (Some(server), Some(own)) = (&self.server, &self.own) else {
+            return;
+        };
+        let (server, me) = (server.address.clone(), own.me.clone());
+        self.place(move || {
+            let file = fetch_release(&server, &me)?;
+            if !bloodshare_host::is_installed() {
+                return install::update(&file);
+            }
+            let path = std::env::temp_dir().join("bloodshare-release");
+            std::fs::write(&path, file).map_err(|e| format!("{}: {e}", path.display()))?;
+            let done = as_admin(&[command::UPDATE.as_ref(), path.as_os_str()]);
+            std::fs::remove_file(path).ok();
+            done
+        });
+    }
+
+    /// Starts the program that was just put in its place, and ends this one.
+    fn hand_over(&mut self) {
+        let program = if bloodshare_host::is_installed() {
+            install::program()
+        } else {
+            std::env::current_exe().map_err(|e| e.to_string())
+        };
+        let started = program.and_then(|p| {
+            let started = std::process::Command::new(p).spawn();
+            started.map_err(|e| e.to_string())
+        });
+        match started {
+            Ok(_) => std::process::exit(0),
+            Err(e) => self.notice = format!("It is in its place but does not start: {e}"),
+        }
+    }
+
+    /// Opens the settings in a window that may change them.
+    fn become_admin(&mut self) {
+        match start_as_admin(&[command::SETTINGS.as_ref()]) {
+            Ok(_) => std::process::exit(0),
+            Err(e) => self.notice = e,
+        }
+    }
+
+    /// Calls a computer again in a moment. It restarts, so it does not answer yet.
+    fn call_again(&mut self) {
+        let (Some(r), Some(wake)) = (&self.returning, self.wake.clone()) else {
+            return;
+        };
+        self.notice = format!(
+            "{} restarts. It is called until it is back.",
+            label(&r.target)
+        );
+        let (send, attempt) = (self.events.0.clone(), self.attempts);
+        std::thread::spawn(move || {
+            std::thread::sleep(CALL_AGAIN);
+            send.send(Event::Again(attempt)).ok();
+            wake();
+        });
+    }
+
+    fn hear_service(&mut self, word: Word) {
+        let news = match word {
+            Word::Asked(r) => return self.hear(Event::Host(HostEvent::Asked(r))),
+            Word::Gone => {
+                self.service = None;
+                (self.request, self.guest) = (None, None);
+                self.address = Err("The Bloodshare service does not answer now.".into());
+                return;
+            }
+            Word::News(n) => n,
+        };
+        let event = match news {
+            News::Hello(h) => return self.meet(h),
+            News::Notice(text) => {
+                self.notice = text;
+                return;
+            }
+            // `Word::Asked` stands for it.
+            News::Asked { .. } => return,
+            // `Line` does what it says.
+            News::Hands(_) => return,
+            News::Withdrawn => HostEvent::Withdrawn,
+            News::Opened {
+                key,
+                name,
+                permissions,
+                address,
+            } => HostEvent::Opened {
+                key,
+                name,
+                permissions,
+                address,
+            },
+            News::SwitchSides { id, key } => HostEvent::SwitchSides { id, key },
+            News::Chat(text) => HostEvent::Chat(text),
+            News::Closed { problem } => HostEvent::Closed { problem },
+            News::Server(id) => HostEvent::Server(id),
+            News::Alias(alias) => HostEvent::Alias(alias),
+        };
+        self.hear(Event::Host(event));
+    }
+
+    /// Takes the settings of the computer as the installed Bloodshare has them.
+    fn meet(&mut self, hello: Hello) {
+        let Hello {
+            key,
+            address,
+            access,
+            server,
+            alias,
+            admin,
+        } = hello;
+        self.service = Some(Service { key, admin });
+        (self.address, self.access, self.alias) = (address, access, alias);
+        let server = server.and_then(|s| ServerAddress::parse(&s));
+        // The ID comes by itself, and only once.
+        if self.server.as_ref().map(|s| &s.address) != server.as_ref() {
+            self.use_server(server);
+        }
+        self.connect_first();
     }
 
     /// With `expected`, only a computer with that key will do.
@@ -372,6 +711,7 @@ impl State {
         };
         self.notice.clear();
         self.changed = None;
+        self.returning = None;
         self.attempts += 1;
         let attempt = self.attempts;
         let surface = NativeSurface::new();
@@ -457,6 +797,8 @@ impl State {
                 permissions,
                 address,
             }) => {
+                // Another window can have answered.
+                self.request = None;
                 self.guest = Some(Guest {
                     key,
                     name,
@@ -466,15 +808,17 @@ impl State {
                     chat: Chat::default(),
                 });
             }
+            // Only the installed Bloodshare needs help with them, and not here.
+            Event::Host(HostEvent::Hands(_)) => {}
             Event::Host(HostEvent::Chat(text)) => {
                 if let Some(g) = &mut self.guest {
                     g.chat.open = true;
                     g.chat.add(false, text);
                 }
             }
-            Event::Host(HostEvent::SwitchSides { id }) => {
+            Event::Host(HostEvent::SwitchSides { id, key }) => {
                 if let Some(g) = &mut self.guest {
-                    g.offers = Some(id);
+                    g.offers = Some((id, key));
                 }
             }
             Event::Host(HostEvent::Closed { problem }) => {
@@ -485,8 +829,41 @@ impl State {
                 }
             }
             Event::Host(HostEvent::Server(id)) => {
+                if let (Ok(id), Some(own), false) = (&id, &self.own, self.is_installed()) {
+                    // For the command line only, and written again at the next start.
+                    own.store.set_id(Some(*id)).ok();
+                }
                 if let Some(s) = &mut self.server {
                     s.id = id;
+                }
+            }
+            Event::Host(HostEvent::Alias(Ok(alias))) => {
+                self.alias_line = TextEdit::default();
+                if let (Some(own), false) = (&self.own, self.is_installed())
+                    && let Err(e) = own.store.set_alias(alias.as_ref())
+                {
+                    self.notice = format!("The name cannot be saved: {e}");
+                }
+                self.alias = alias;
+            }
+            Event::Host(HostEvent::Alias(Err(why))) => self.notice = why,
+            Event::Service(word) => self.hear_service(word),
+            Event::Nearby(found) => self.hear_nearby(found),
+            Event::Newer(version) => self.newer = Some(version),
+            Event::Placed(done) => {
+                self.placing = false;
+                match done {
+                    Ok(()) => self.hand_over(),
+                    Err(why) => self.notice = why,
+                }
+            }
+            Event::Again(attempt) => {
+                if attempt == self.attempts
+                    && self.looking.is_none()
+                    && let Some(r) = self.returning.take()
+                {
+                    self.connect_to(r.target.clone(), r.key);
+                    self.returning = Some(r);
                 }
             }
             Event::KeySeen(attempt, key) => {
@@ -514,7 +891,10 @@ impl State {
             return;
         };
         match event {
-            ViewerEvent::Asking => l.asking = true,
+            ViewerEvent::Asking => {
+                l.asking = true;
+                self.returning = None;
+            }
             ViewerEvent::PasswordOpens { code } => l.password_opens = Some(code),
             ViewerEvent::Wrong { wait_s: 0 } => l.answer = "That did not open it.".into(),
             ViewerEvent::Wrong { wait_s } => {
@@ -529,10 +909,12 @@ impl State {
                 if let Some(Err(e)) = saved {
                     self.notice = format!("This computer cannot be remembered: {e}");
                 }
+                self.was_at(computer);
             }
             ViewerEvent::Refused => self.stop("The other computer said no, or nobody answered."),
-            ViewerEvent::Ended => self.stop("The other computer ended the session."),
-            ViewerEvent::Failed(why) => self.stop(&why),
+            ViewerEvent::Ended => self.over("The other computer ended the session."),
+            ViewerEvent::Failed(why) => self.over(&why),
+            ViewerEvent::OtherKey(key) => l.other_key = Some(key),
             ViewerEvent::Allowed(permissions) => {
                 l.allow(permissions, &front);
                 l.news = "The other computer changed what you may do.".into();
@@ -597,16 +979,45 @@ impl State {
         l.out.send(Message::Unlock { password, code }).ok();
     }
 
+    /// The session ended there. A computer that was told to restart is called again.
+    fn over(&mut self, why: &str) {
+        if let Some(l) = &self.looking
+            && l.tools.restarted.is_some_and(|t| t.elapsed() < RESTARTS)
+        {
+            self.returning = Some(Returning {
+                target: l.target.clone(),
+                key: l.key,
+                until: Instant::now() + RESTARTS,
+            });
+        }
+        self.stop(why);
+        self.returning.take_if(|r| r.until <= Instant::now());
+        self.call_again();
+    }
+
     fn stop(&mut self, notice: &str) {
         self.looking = None;
         self.notice = notice.into();
     }
 }
 
+/// Lets a program with the rights of an administrator do something, and waits for it. That program
+/// says itself what went wrong.
+fn as_admin(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    match start_as_admin(args)?.wait() {
+        Ok(0) => Ok(()),
+        _ => Err("It did not work, and nothing was changed here.".into()),
+    }
+}
+
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut heard = false;
     while let Ok(event) = s.events.1.try_recv() {
-        if matches!(event, Event::Host(HostEvent::Asked(_) | HostEvent::Chat(_))) {
+        if matches!(
+            event,
+            Event::Host(HostEvent::Asked(_) | HostEvent::Chat(_))
+                | Event::Service(Word::Asked(_) | Word::News(News::Chat(_)))
+        ) {
             tx.focus_window("main");
         }
         s.hear(event);
@@ -616,6 +1027,10 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    match command::parse(std::env::args_os().skip(1)) {
+        Some(command::Command::Window { .. }) => {}
+        other => std::process::exit(command::run(other)),
+    }
     rune::run(AppSpec {
         min_size: Some((640.0, 420.0)),
         setup: Some(setup),

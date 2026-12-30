@@ -15,7 +15,8 @@ pub(crate) fn tidy(text: &str) -> String {
         .collect()
 }
 
-/// Sends all of `messages` up to the end, and closes the connection.
+/// Sends all of `messages` up to the end. After [`Message::End`] the other side closes the
+/// connection: closed from here while something still comes, Windows would throw away that last word.
 pub(crate) fn write(mut stream: &TcpStream, mut sender: Sender, messages: mpsc::Receiver<Message>) {
     let mut next = messages.recv().ok();
     while let Some(message) = next.take() {
@@ -25,8 +26,12 @@ pub(crate) fn write(mut stream: &TcpStream, mut sender: Sender, messages: mpsc::
             (&message, &following),
             (Message::PointerTo { .. }, Some(Message::PointerTo { .. }))
         );
-        if !stale && sender.send(&mut stream, &message).is_err() || message == Message::End {
+        if !stale && sender.send(&mut stream, &message).is_err() {
             break;
+        }
+        if message == Message::End {
+            stream.shutdown(Shutdown::Write).ok();
+            return;
         }
         next = following.or_else(|| messages.recv().ok());
     }

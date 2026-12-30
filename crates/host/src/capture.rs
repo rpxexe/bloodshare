@@ -57,11 +57,13 @@ pub struct Screen {
     /// administrator, and after the resolution changes.
     duplication: Option<IDXGIOutputDuplication>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    follow: bool,
 }
 
 impl Screen {
     /// `index` counts as [`displays`] does. The main display when there is none of that number.
-    pub fn open(index: usize) -> Result<Self> {
+    /// With `follow`, the system also sees the pages that Windows shows of its own.
+    pub fn open(index: usize, follow: bool) -> Result<Self> {
         let mut all = outputs()?;
         if all.is_empty() {
             return Err(windows::core::Error::new(
@@ -93,6 +95,7 @@ impl Screen {
             output: output.cast()?,
             duplication: None,
             staging: None,
+            follow,
         })
     }
 
@@ -100,6 +103,9 @@ impl Screen {
     /// time, or cannot be seen at the moment.
     pub fn next(&mut self, wait: Duration, picture: &mut Picture) -> Result<bool> {
         if self.duplication.is_none() {
+            if self.follow {
+                crate::desktop::follow();
+            }
             // SAFETY: both objects are live.
             match unsafe { self.output.DuplicateOutput(&self.device) } {
                 Ok(d) => self.duplication = Some(d),

@@ -13,7 +13,7 @@ fn look(screen: &mut Screen, p: &mut Picture) -> Result<(), Box<dyn std::error::
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut screen, mut p) = (Screen::open(0)?, Picture::default());
+    let (mut screen, mut p) = (Screen::open(0, false)?, Picture::default());
     look(&mut screen, &mut p)?;
     // How red the middle of the screen is, and how bright all of it.
     let red = |p: &Picture| {

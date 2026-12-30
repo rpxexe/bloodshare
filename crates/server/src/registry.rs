@@ -1,11 +1,11 @@
 //! Which ID belongs to which key. An ID is never given away again.
 
-use bloodshare_wire::{DeviceId, Identity, PeerKey};
+use bloodshare_wire::{Alias, DeviceId, Identity, PeerKey};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Registry {
     file: File,
@@ -80,6 +80,64 @@ impl Registry {
     }
 }
 
+/// Which name belongs to which ID. A name that was given back is free for anyone.
+pub(crate) struct Aliases {
+    path: PathBuf,
+    by_name: HashMap<Alias, DeviceId>,
+}
+
+impl Aliases {
+    pub(crate) fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        };
+        let mut by_name = HashMap::new();
+        for (i, line) in text.lines().enumerate() {
+            let entry = line
+                .split_once(' ')
+                .and_then(|(id, name)| Some((Alias::parse(name)?, DeviceId::parse(id)?)));
+            let (name, id) =
+                entry.ok_or_else(|| format!("{}: line {} is damaged", path.display(), i + 1))?;
+            by_name.insert(name, id);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            by_name,
+        })
+    }
+
+    pub(crate) fn id(&self, name: &Alias) -> Option<DeviceId> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Gives `id` this name instead of the one it had. `false` when another computer has it.
+    ///
+    /// shortcut: writes the whole list each time. Upgrade when a server has many thousand names.
+    pub(crate) fn set(&mut self, id: DeviceId, name: Option<Alias>) -> io::Result<bool> {
+        let now = name.as_ref().and_then(|n| self.id(n));
+        if now.is_some_and(|other| other != id) {
+            return Ok(false);
+        }
+        let mut new = self.by_name.clone();
+        new.retain(|_, of| *of != id);
+        new.extend(name.map(|n| (n, id)));
+        if new != self.by_name {
+            let line = |(n, i): (&Alias, &DeviceId)| format!("{} {n}\n", i.number());
+            let text: String = new.iter().map(line).collect();
+            let half = self.path.with_extension("new");
+            let mut file = File::create(&half)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(half, &self.path)?;
+            self.by_name = new;
+        }
+        Ok(true)
+    }
+}
+
 /// The server's own key. Every app is given it, so it is made once and never replaced.
 pub(crate) fn identity(path: &Path) -> Result<Identity, Box<dyn Error>> {
     match fs::read(path) {
@@ -109,6 +167,25 @@ pub(crate) fn identity(path: &Path) -> Result<Identity, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_has_one_computer_and_a_computer_one_name() {
+        let path = std::env::temp_dir().join(format!("bloodshare-names-{}", std::process::id()));
+        let [a, b] = [123_456_789, 987_654_321].map(|n| DeviceId::new(n).unwrap());
+        let [desk, door] = ["desk", "door"].map(|n| Alias::parse(n).unwrap());
+        let mut all = Aliases::open(&path).unwrap();
+        assert!(all.set(a, Some(desk.clone())).unwrap());
+        assert!(!all.set(b, Some(desk.clone())).unwrap());
+        assert!(all.set(a, Some(door.clone())).unwrap());
+        assert!(all.set(b, Some(desk.clone())).unwrap());
+        let mut all = Aliases::open(&path).unwrap();
+        assert_eq!((all.id(&door), all.id(&desk)), (Some(a), Some(b)));
+        assert!(all.set(a, None).unwrap());
+        assert_eq!(Aliases::open(&path).unwrap().id(&door), None);
+        fs::write(&path, "nonsense\n").unwrap();
+        assert!(Aliases::open(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn ids_and_the_server_key_last_and_damage_is_not_passed_over() {
