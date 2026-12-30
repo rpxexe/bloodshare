@@ -1,6 +1,7 @@
-//! What stays on this computer between runs: its own key, the keys of computers it knows, and the
-//! server.
+//! What stays on this computer between runs: its own key, the keys of computers it knows, the
+//! server, and who may come in.
 
+use bloodshare_session::Access;
 use bloodshare_wire::{Identity, PeerKey, ServerAddress};
 use std::error::Error;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ impl Store {
         Ok(Self::at(PathBuf::from(base).join("Bloodshare"))?)
     }
 
-    fn at(folder: PathBuf) -> io::Result<Self> {
+    pub(crate) fn at(folder: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&folder)?;
         Ok(Self { folder })
     }
@@ -80,6 +81,24 @@ impl Store {
         self.write("known.txt", text.as_bytes())
     }
 
+    /// Where [`Self::access`] is read from, to tell a person.
+    pub(crate) fn access_file(&self) -> PathBuf {
+        self.folder.join("access")
+    }
+
+    pub(crate) fn access(&self) -> Result<Access, Box<dyn Error>> {
+        match fs::read(self.access_file()) {
+            Ok(hidden) => Ok(Access::from_bytes(&bloodshare_host::unprotect(&hidden)?)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Access::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn set_access(&self, access: &Access) -> Result<(), Box<dyn Error>> {
+        let hidden = bloodshare_host::protect(&access.to_bytes()?)?;
+        Ok(self.write("access", &hidden)?)
+    }
+
     /// `None` when there is none, or the file holds no server.
     pub(crate) fn server(&self) -> io::Result<Option<ServerAddress>> {
         match fs::read_to_string(self.folder.join("server.txt")) {
@@ -121,6 +140,13 @@ mod tests {
         assert_eq!(store.server().unwrap(), Some(server));
         store.set_server(None).unwrap();
         assert_eq!(store.server().unwrap(), None);
+
+        let mut access = store.access().unwrap();
+        access.put(key, "Desk".into(), true);
+        store.set_access(&access).unwrap();
+        assert!(store.access().unwrap().list[0].blocked);
+        fs::write(store.access_file(), b"damaged").unwrap();
+        assert!(store.access().is_err(), "a lost block list must be noticed");
 
         fs::write(folder.join("identity"), b"damaged").unwrap();
         assert!(store.identity().is_err());

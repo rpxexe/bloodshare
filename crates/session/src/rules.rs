@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The same as `Guest` in `core/exports.blood`. All zeros lets nobody in.
 #[repr(C)]
@@ -13,6 +13,15 @@ pub(crate) struct Guest {
     granted: u32,
 }
 
+/// The same as `Tries` in `core/exports.blood`: wrong tries of the unattended password.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tries {
+    last_ms: u64,
+    wrong: u32,
+    unused: u32,
+}
+
 #[link(name = "bloodshare_core")]
 unsafe extern "C" {
     fn bloodshare_ask(now_ms: u64) -> Guest;
@@ -21,6 +30,9 @@ unsafe extern "C" {
     fn bloodshare_end(guest: *mut Guest);
     fn bloodshare_tick(guest: *mut Guest, now_ms: u64);
     fn bloodshare_allows(guest: *const Guest, action: u32) -> bool;
+    fn bloodshare_try_start(tries: *mut Tries, now_ms: u64) -> bool;
+    fn bloodshare_try_wait_ms(tries: *const Tries, now_ms: u64) -> u64;
+    fn bloodshare_try_succeed(tries: *mut Tries);
 }
 
 #[derive(Clone, Copy)]
@@ -62,5 +74,21 @@ impl Guest {
 
     pub(crate) fn allows(&self, action: Action) -> bool {
         unsafe { bloodshare_allows(self, action as u32) }
+    }
+}
+
+// SAFETY, for every call: as for `Guest`.
+impl Tries {
+    /// `false` when it is too early. Otherwise this counts as a wrong try until [`Self::succeed`].
+    pub(crate) fn start(&mut self) -> bool {
+        unsafe { bloodshare_try_start(self, now_ms()) }
+    }
+
+    pub(crate) fn wait(&self) -> Duration {
+        Duration::from_millis(unsafe { bloodshare_try_wait_ms(self, now_ms()) })
+    }
+
+    pub(crate) fn succeed(&mut self) {
+        unsafe { bloodshare_try_succeed(self) }
     }
 }

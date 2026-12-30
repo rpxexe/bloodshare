@@ -45,6 +45,12 @@ do not interoperate.
    Still to do: a direct way between different networks (UDP hole punching), which would save the
    server's traffic.
 4. Access: unattended password, two-factor, permission profiles, access list.
+   Built 2026-12-30. The password is stored as salted Argon2id, inside a file that only this
+   Windows user can read. Five wrong tries are free, then the wait grows from one to five minutes;
+   computers on the list count apart from strangers. The code follows RFC 6238 and opens once.
+   There are two profiles, looking and full control. Named profiles come with step 5, which
+   brings more kinds of permission. It works while Bloodshare runs and somebody is signed in to
+   Windows; the service of step 7 lifts that.
 5. Session tools: clipboard, file manager, chat, several monitors, quality settings, audio.
 6. More tools: recording, whiteboard, screenshot, system information, TCP tunnels, switch sides,
    Ctrl+Alt+Del, lock, restart and reconnect, elevation, privacy screen, remote printing,

@@ -32,3 +32,20 @@ test "a refused or ended session stays closed" {
     assert !ended.allows(.View)
     assert !ended.accept(Permissions {}, 2)
 }
+
+test "five tries are free and then each wrong one costs time" {
+    let t = Tries {}
+    assert t.start(0)
+    assert t.start(1)
+    assert t.start(2)
+    assert t.start(3)
+    assert t.start(4)
+    assert !t.start(5)
+    assert t.wait_ms(1004) == 59000
+    assert t.start(60004)
+    assert !t.start(120004)
+    assert t.start(180004)
+    t.succeed()
+    assert t.start(180005)
+    assert t.start(180006)
+}

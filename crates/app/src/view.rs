@@ -1,16 +1,16 @@
 //! What the window shows. The colours are those of `docs/PLAN.md`; ornaments come with the theme.
 
-use crate::{Looking, State, label};
+use crate::{Looking, State, access, label};
 use bloodshare_wire::{Button, Message, Permissions};
 use rune::{
-    Color, Cx, Drag, El, Phase, PointerButton, SurfaceFit, TextStyle, WheelEvent, col, el, row,
-    text, text_input,
+    Color, Cx, Drag, El, Phase, PointerButton, ScrollSpec, SurfaceFit, TextStyle, WheelEvent, col,
+    el, row, text, text_input,
 };
 use std::sync::atomic::Ordering;
 
-const TITLE: TextStyle = TextStyle::new(30.0, 600.0);
-const HEAD: TextStyle = TextStyle::new(18.0, 600.0);
-const BODY: TextStyle = TextStyle::new(15.0, 400.0);
+pub(crate) const TITLE: TextStyle = TextStyle::new(30.0, 600.0);
+pub(crate) const HEAD: TextStyle = TextStyle::new(18.0, 600.0);
+pub(crate) const BODY: TextStyle = TextStyle::new(15.0, 400.0);
 
 fn ground() -> Color {
     Color::srgb(0x0E0B0D)
@@ -18,16 +18,16 @@ fn ground() -> Color {
 fn panel() -> Color {
     Color::srgb(0x171215)
 }
-fn sunk() -> Color {
+pub(crate) fn sunk() -> Color {
     Color::srgb(0x080607)
 }
-fn ink() -> Color {
+pub(crate) fn ink() -> Color {
     Color::srgb(0xEFE6DF)
 }
-fn soft() -> Color {
+pub(crate) fn soft() -> Color {
     Color::srgb(0xB3A5A0)
 }
-fn red() -> Color {
+pub(crate) fn red() -> Color {
     Color::srgb(0xA3122A)
 }
 fn metal() -> Color {
@@ -37,7 +37,8 @@ fn metal() -> Color {
 pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
     let page = match &s.looking {
         Some(l) if l.open.is_some() => session(l),
-        _ => home(s),
+        _ if s.page.open => scrolled("access", access::page(s)),
+        _ => scrolled("home", home(s)),
     };
     let mut all = col().w_full().h_full().fill(ground());
     if let Some((name, key)) = &s.guest {
@@ -49,6 +50,13 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
                         .color(ink())
                         .grow(1.0),
                 )
+                .children((!s.access.is_listed(*key)).then(|| {
+                    button("list-guest", "Add to list", sunk(), |s| {
+                        if let Some((name, key)) = s.guest.clone() {
+                            s.change_access(|a| a.put(key, name, false));
+                        }
+                    })
+                }))
                 .child(button("end-guest", "End session", sunk(), |s| {
                     if let Some(h) = &s.host {
                         h.end_session();
@@ -69,8 +77,13 @@ fn bar(fill: Color) -> El {
         .fill(fill)
 }
 
-fn button(key: &'static str, label: &'static str, fill: Color, act: fn(&mut State)) -> El {
-    el().key(key)
+pub(crate) fn button(
+    key: impl ToString,
+    label: &'static str,
+    fill: Color,
+    act: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key.to_string())
         .role("button")
         .label(label)
         .focusable(true)
@@ -84,66 +97,20 @@ fn button(key: &'static str, label: &'static str, fill: Color, act: fn(&mut Stat
         .on_press(act)
 }
 
+fn scrolled(key: &'static str, page: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(page)
+}
+
 fn home(s: &State) -> El {
-    let mut page = col().w_full().grow(1.0).padding(32.0).gap(20.0);
+    let mut page = col().w_full().padding(32.0).gap(20.0);
     page = page.child(text("Bloodshare").font(TITLE).color(ink()));
-    if let Some(r) = &s.request {
-        page = page.child(
-            card()
-                .key("request")
-                .border(1.0, red())
-                .child(
-                    text(format!("{} wants to connect", r.name))
-                        .font(HEAD)
-                        .color(ink()),
-                )
-                .child(line(format!(
-                    "{}. Anyone can use any name, so compare the key:",
-                    match r.address {
-                        Some(a) => format!("From {}", a.ip()),
-                        None => "Through the server".into(),
-                    }
-                )))
-                .child(line(r.key.to_string()))
-                .child(
-                    row()
-                        .gap(12.0)
-                        .child(button("refuse", "Refuse", sunk(), |s| s.answer(None)))
-                        .child(button("look", "Let them look", sunk(), |s| {
-                            s.answer(Some(Permissions { input: false }));
-                        }))
-                        .child(button("control", "Let them control", red(), |s| {
-                            s.answer(Some(Permissions { input: true }));
-                        })),
-                ),
-        );
-    }
-    if let Some((target, key)) = &s.changed {
-        page = page.child(
-            card()
-                .key("changed")
-                .border(1.0, red())
-                .child(text(format!("{} has a different key than before", label(target))).font(HEAD).color(ink()))
-                .child(line("It may be another computer, or Bloodshare was set up anew there, or someone sits in between. Ask the person there to read out their key. Go on only if it is this one:".into()))
-                .child(line(key.to_string()))
-                .child(
-                    row()
-                        .gap(12.0)
-                        .child(button("cancel", "Cancel", sunk(), |s| s.changed = None))
-                        .child(button("trust", "Trust the new key", sunk(), State::trust_changed)),
-                ),
-        );
-    }
-    if !s.notice.is_empty() {
-        page = page.child(
-            text(s.notice.clone())
-                .key("notice")
-                .font(BODY)
-                .color(ink())
-                .w_full()
-                .wrap(),
-        );
-    }
+    page = urgent(s, page);
     let mut own = card()
         .w(0.0)
         .grow(1.0)
@@ -159,11 +126,17 @@ fn home(s: &State) -> El {
         (None, Err(why)) => own.child(line(why.clone())),
     };
     if let Some(o) = &s.own {
-        own = own.child(line(format!("Key {}", o.me.public())));
+        own = own
+            .child(line(format!("Key {}", o.me.public())))
+            .child(
+                row().child(button("access", "Who may come in", sunk(), |s| {
+                    s.page.open = true;
+                })),
+            );
     }
     page = page.child(row().w_full().gap(20.0).child(own).child(other(s)));
     // A question comes first, and the window may have no room for both.
-    if s.own.is_some() && s.request.is_none() && s.changed.is_none() {
+    if s.own.is_some() && s.request.is_none() && s.changed.is_none() && s.looking.is_none() {
         page = page.child(server(s));
     }
     page
@@ -217,8 +190,20 @@ fn server(s: &State) -> El {
     )
 }
 
-fn field(edit: &rune::TextEdit, label: &'static str, hint: &'static str) -> El {
-    text_input(edit, BODY)
+pub(crate) fn field(edit: &rune::TextEdit, label: &'static str, hint: &'static str) -> El {
+    boxed(text_input(edit, BODY), label, hint)
+}
+
+pub(crate) fn secret_field(
+    edit: &rune::SecretInput,
+    label: &'static str,
+    hint: &'static str,
+) -> El {
+    boxed(rune::secret_input(edit, BODY), label, hint).w_full()
+}
+
+fn boxed(input: El, label: &'static str, hint: &'static str) -> El {
+    input
         .label(label)
         .placeholder(hint, soft())
         .color(ink())
@@ -230,7 +215,76 @@ fn field(edit: &rune::TextEdit, label: &'static str, hint: &'static str) -> El {
         .border(1.0, metal())
 }
 
-fn card() -> El {
+/// Questions and news, which every page shows.
+pub(crate) fn urgent(s: &State, mut page: El) -> El {
+    if let Some(r) = &s.request {
+        page = page.child(
+            card()
+                .key("request")
+                .border(1.0, red())
+                .child(
+                    text(format!("{} wants to connect", r.name))
+                        .font(HEAD)
+                        .color(ink()),
+                )
+                .child(line(format!(
+                    "{}. Anyone can use any name, so compare the key:",
+                    match r.address {
+                        Some(a) => format!("From {}", a.ip()),
+                        None => "Through the server".into(),
+                    }
+                )))
+                .child(line(r.key.to_string()))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .child(button("block", "Block", sunk(), |s| {
+                            if let Some(r) = &s.request {
+                                let (key, name) = (r.key, r.name.clone());
+                                s.change_access(|a| a.put(key, name, true));
+                            }
+                            s.answer(None);
+                        }))
+                        .child(button("refuse", "Refuse", sunk(), |s| s.answer(None)))
+                        .child(button("look", "Let them look", sunk(), |s| {
+                            s.answer(Some(Permissions { input: false }));
+                        }))
+                        .child(button("control", "Let them control", red(), |s| {
+                            s.answer(Some(Permissions { input: true }));
+                        })),
+                ),
+        );
+    }
+    if let Some((target, key)) = &s.changed {
+        page = page.child(
+            card()
+                .key("changed")
+                .border(1.0, red())
+                .child(text(format!("{} has a different key than before", label(target))).font(HEAD).color(ink()))
+                .child(line("It may be another computer, or Bloodshare was set up anew there, or someone sits in between. Ask the person there to read out their key. Go on only if it is this one:".into()))
+                .child(line(key.to_string()))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .child(button("cancel", "Cancel", sunk(), |s| s.changed = None))
+                        .child(button("trust", "Trust the new key", sunk(), State::trust_changed)),
+                ),
+        );
+    }
+    if !s.notice.is_empty() {
+        page = page.child(
+            text(s.notice.clone())
+                .key("notice")
+                .font(BODY)
+                .color(ink())
+                .w_full()
+                .wrap(),
+        );
+    }
+    page
+}
+
+pub(crate) fn card() -> El {
     col()
         .padding(20.0)
         .gap(12.0)
@@ -239,7 +293,7 @@ fn card() -> El {
         .border(1.0, metal())
 }
 
-fn line(words: String) -> El {
+pub(crate) fn line(words: String) -> El {
     text(words).font(BODY).color(soft()).w_full().wrap()
 }
 
@@ -257,7 +311,10 @@ fn other(s: &State) -> El {
         if let Some(k) = l.key {
             other = other.child(line(format!("Its key is {k}")));
         }
-        return other.child(button("stop", "Cancel", sunk(), |s| s.looking = None));
+        if let (true, Some(code)) = (l.asking, l.password_opens) {
+            other = other.child(unlock(l, code));
+        }
+        return other.child(row().child(button("stop", "Cancel", sunk(), |s| s.looking = None)));
     }
     let hint = "ID, or address such as 192.168.1.20";
     let field = field(&s.target, "ID or address of the other computer", hint)
@@ -268,6 +325,37 @@ fn other(s: &State) -> El {
     other
         .child(field)
         .child(row().child(button("connect", "Connect", red(), State::connect)))
+}
+
+/// For when nobody is at the other computer.
+fn unlock(l: &Looking, code: bool) -> El {
+    let mut all = col()
+        .w_full()
+        .gap(12.0)
+        .child(line("Or open it with its password:".into()))
+        .child(
+            secret_field(&l.password, "Password of the other computer", "Password")
+                .key("unlock-password")
+                .on_secret_edit_opt(|s: &mut State| s.looking.as_mut().map(|l| &mut l.password))
+                .on_submit(|s: &mut State, _| s.unlock()),
+        );
+    if code {
+        all = all.child(
+            field(
+                &l.code,
+                "Code from the authenticator app",
+                "Code from the authenticator app",
+            )
+            .key("unlock-code")
+            .w_full()
+            .on_edit_opt(|s: &mut State| s.looking.as_mut().map(|l| &mut l.code))
+            .on_submit(|s: &mut State, _| s.unlock()),
+        );
+    }
+    if !l.answer.is_empty() {
+        all = all.child(line(l.answer.clone()));
+    }
+    all.child(row().child(button("unlock", "Open", red(), State::unlock)))
 }
 
 fn session(l: &Looking) -> El {
@@ -388,34 +476,23 @@ mod tests {
 
     fn looking(input: bool) -> (Runtime<State>, mpsc::Receiver<Message>) {
         let (out, heard) = mpsc::channel();
-        let state = State {
-            own: None,
-            name: String::new(),
-            address: Err(String::new()),
-            server: None,
-            server_line: rune::TextEdit::default(),
-            events: mpsc::channel(),
-            wake: None,
-            host: None,
-            request: None,
-            guest: None,
-            target: rune::TextEdit::default(),
-            looking: Some(Looking {
-                attempt: 1,
-                target: Target::Address("10.0.0.1:1".parse().unwrap()),
-                key: None,
-                open: Some(Permissions { input }),
-                asking: true,
-                out,
-                surface: NativeSurface::new(),
-                size: Arc::new(AtomicU64::new(1920 << 32 | 1080)),
-                _keys: None,
-                _viewer: None,
-            }),
-            attempts: 1,
-            changed: None,
-            notice: String::new(),
-        };
+        let mut state = State::new(None, String::new());
+        state.looking = Some(Looking {
+            attempt: 1,
+            target: Target::Address("10.0.0.1:1".parse().unwrap()),
+            key: None,
+            open: Some(Permissions { input }),
+            asking: true,
+            password_opens: None,
+            password: rune::SecretInput::default(),
+            code: rune::TextEdit::default(),
+            answer: String::new(),
+            out,
+            surface: NativeSurface::new(),
+            size: Arc::new(AtomicU64::new(1920 << 32 | 1080)),
+            _keys: None,
+            _viewer: None,
+        });
         let mut rt = Runtime::new(
             state,
             view,

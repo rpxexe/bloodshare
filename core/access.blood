@@ -72,3 +72,32 @@ pub fn Session.tick(mut own: Session, now_ms: u64) {
 pub fn Session.allows(own: Session, action: Action) -> bool {
     own.phase == Phase.Open && own.permissions.allows(action)
 }
+
+/// Wrong tries of the unattended password since the last right one.
+@derive(Copy, Eq, Show)
+pub struct Tries { wrong: u32 = 0, last_ms: u64 = 0 }
+
+/// How long until the next try. Five are free. Then the wait doubles from one minute up to five,
+/// so guessing gets about 300 tries a day, and an owner who is kept busy by it still gets a turn.
+pub fn Tries.wait_ms(own: Tries, now_ms: u64) -> u64 {
+    let pause: u64 = match own.wrong {
+        0 | 1 | 2 | 3 | 4 => 0,
+        5 => 60000,
+        6 => 120000,
+        7 => 240000,
+        _ => 300000,
+    }
+    if now_ms < own.last_ms { return pause }
+    let passed = now_ms - own.last_ms
+    if passed >= pause { 0 } else { pause - passed }
+}
+
+/// Counted before the password is looked at, so that nobody can leave before the count.
+pub fn Tries.start(mut own: Tries, now_ms: u64) -> bool {
+    if own.wait_ms(now_ms) > 0 { return false }
+    if own.wrong < 1000 { own.wrong = own.wrong + 1 }
+    own.last_ms = now_ms
+    true
+}
+
+pub fn Tries.succeed(mut own: Tries) { own.wrong = 0 }

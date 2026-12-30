@@ -72,3 +72,31 @@ pub fn allows(g: Guest, action: u32) -> bool {
         _ => false,
     }
 }
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Tries {
+    last_ms: u64
+    wrong: u32
+    unused: u32
+}
+
+/// Whether the password may be tried now. The try counts as wrong until `bloodshare_try_succeed`.
+@export("bloodshare_try_start")
+pub fn try_start(mut t: Tries, now_ms: u64) -> bool {
+    let own = bloodshare_core.access.Tries { wrong: t.wrong, last_ms: t.last_ms }
+    let ok = own.start(now_ms)
+    t = Tries { last_ms: own.last_ms, wrong: own.wrong, unused: 0 }
+    ok
+}
+
+@export("bloodshare_try_wait_ms")
+pub fn try_wait_ms(t: Tries, now_ms: u64) -> u64 {
+    bloodshare_core.access.Tries { wrong: t.wrong, last_ms: t.last_ms }.wait_ms(now_ms)
+}
+
+@export("bloodshare_try_succeed")
+pub fn try_succeed(mut t: Tries) {
+    let own = bloodshare_core.access.Tries { wrong: t.wrong, last_ms: t.last_ms }
+    own.succeed()
+    t = Tries { last_ms: own.last_ms, wrong: own.wrong, unused: 0 }
+}

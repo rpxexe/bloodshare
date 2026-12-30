@@ -3,7 +3,7 @@
 
 use super::*;
 use bloodshare_server::Server;
-use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, ServerAddress};
+use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, Secret, ServerAddress};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ fn rig() -> Rig {
     let (did, done) = mpsc::channel();
     let host = Host::with(
         Arc::new(Identity::generate().unwrap()),
+        Access::default(),
         Arc::new(move |e| {
             event.send(e).ok();
         }),
@@ -47,8 +48,12 @@ fn rig() -> Rig {
 
 impl Rig {
     fn viewer(&self) -> (Viewer, mpsc::Receiver<ViewerEvent>) {
+        self.viewer_as(Identity::generate().unwrap())
+    }
+
+    fn viewer_as(&self, me: Identity) -> (Viewer, mpsc::Receiver<ViewerEvent>) {
         let (event, events) = mpsc::channel();
-        let me = Arc::new(Identity::generate().unwrap());
+        let me = Arc::new(me);
         let v = Viewer::connect(
             Target::Address(self.address),
             me,
@@ -338,4 +343,89 @@ fn nobody_is_reached_at_an_unknown_id_or_by_a_false_server_or_after_going_offlin
     // Time for the server to see the line close.
     std::thread::sleep(Duration::from_millis(500));
     fails(hub.address.clone(), id);
+}
+
+fn unlock(password: &str) -> Message {
+    Message::Unlock {
+        password: Secret(password.into()),
+        code: String::new(),
+    }
+}
+
+#[test]
+fn the_password_opens_with_nobody_there_and_wrong_ones_soon_cost_time() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let friend = Identity::generate().unwrap();
+    let mut access = Access {
+        unattended: Some(Unattended::new("open sesame now", false).unwrap()),
+        ..Access::default()
+    };
+    access.put(friend.public(), "Friend".into(), false);
+    rig.host.set_access(access);
+
+    let (viewer, seen) = rig.viewer();
+    let _nobody_answers = rig.asked();
+    wait(&seen, "offer", |e| {
+        matches!(e, ViewerEvent::PasswordOpens { code: false })
+    });
+    for n in 1..=5 {
+        viewer.send(unlock("open sesame"));
+        wait(&seen, "refusal", |e| {
+            assert!(!matches!(e, ViewerEvent::Opened(_)));
+            matches!(e, ViewerEvent::Wrong { wait_s } if (*wait_s > 0) == (n == 5))
+        });
+    }
+    // Too early now, so even the right one does not count.
+    viewer.send(unlock("open sesame now"));
+    wait(&seen, "refusal", |e| {
+        assert!(!matches!(e, ViewerEvent::Opened(_)));
+        matches!(e, ViewerEvent::Wrong { wait_s: 1.. })
+    });
+    drop(viewer);
+    assert!(matches!(
+        rig.events.recv_timeout(LONG),
+        Ok(HostEvent::Withdrawn)
+    ));
+
+    // A computer on the list is not kept out by the stranger's tries.
+    let (viewer, seen) = rig.viewer_as(friend);
+    let _nobody_answers = rig.asked();
+    viewer.send(unlock("open sesame now"));
+    wait(
+        &seen,
+        "opening",
+        |e| matches!(e, ViewerEvent::Opened(p) if !p.input),
+    );
+    wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+    viewer.send(MOVE);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rig.done.try_recv().is_err(), "only looking was allowed");
+}
+
+#[test]
+fn a_blocked_or_unlisted_computer_is_refused_without_asking_anyone() {
+    let rig = rig();
+    let foe = Identity::generate().unwrap();
+    let mut access = Access::default();
+    access.put(foe.public(), "Foe".into(), true);
+    rig.host.set_access(access);
+    let (_v, seen) = rig.viewer_as(foe);
+    wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
+    rig.host.set_access(Access::closed());
+    let (_v, seen) = rig.viewer();
+    wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
+    assert!(rig.events.try_recv().is_err());
+}
+
+#[test]
+fn a_password_that_was_not_asked_for_opens_nothing() {
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    let _request = rig.asked();
+    viewer.send(unlock(""));
+    wait(&seen, "refusal", |e| {
+        assert!(!matches!(e, ViewerEvent::Opened(_)));
+        matches!(e, ViewerEvent::Wrong { .. })
+    });
 }

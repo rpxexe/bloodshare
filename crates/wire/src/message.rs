@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// What the controlled computer lets the other side do. That computer checks every message
 /// against its own copy; the viewer gets one only to grey out what it may not use.
@@ -15,11 +16,35 @@ pub enum Button {
     Middle,
 }
 
+/// A password on its way. Its `Debug` keeps it out of logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     /// Viewer: may I come in? `name` is only a claim, the key is what identifies a computer.
     Ask {
         name: String,
+    },
+    /// Host, while its person is asked: the unattended password opens too. With `code`, a code from
+    /// the authenticator app must come along.
+    PasswordOpens {
+        code: bool,
+    },
+    /// Viewer: an answer to [`Self::PasswordOpens`].
+    Unlock {
+        password: Secret,
+        code: String,
+    },
+    /// Not opened. Which part was wrong is not said. The next try counts after `wait_s` seconds.
+    Wrong {
+        wait_s: u32,
     },
     Accepted {
         permissions: Permissions,
