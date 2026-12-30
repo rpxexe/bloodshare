@@ -1,6 +1,7 @@
 //! The rules on who gets in and what a guest may do. They are written in Blood, in `core/`.
 #![allow(unsafe_code)]
 
+use bloodshare_wire::Permissions;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub(crate) struct Tries {
 unsafe extern "C" {
     fn bloodshare_ask(now_ms: u64) -> Guest;
     fn bloodshare_accept(guest: *mut Guest, granted: u32, now_ms: u64) -> bool;
+    fn bloodshare_change(guest: *mut Guest, granted: u32) -> bool;
     fn bloodshare_refuse(guest: *mut Guest);
     fn bloodshare_end(guest: *mut Guest);
     fn bloodshare_tick(guest: *mut Guest, now_ms: u64);
@@ -35,10 +37,16 @@ unsafe extern "C" {
     fn bloodshare_try_succeed(tries: *mut Tries);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     View = 0,
     Input = 1,
+    Clipboard = 2,
+    Hear = 3,
+    Files = 4,
+    Tunnel = 5,
+    Restart = 6,
+    Privacy = 7,
 }
 
 fn now_ms() -> u64 {
@@ -54,8 +62,13 @@ impl Guest {
     }
 
     /// `false` when the request is no longer waiting.
-    pub(crate) fn accept(&mut self, input: bool) -> bool {
-        unsafe { bloodshare_accept(self, input.into(), now_ms()) }
+    pub(crate) fn accept(&mut self, granted: Permissions) -> bool {
+        unsafe { bloodshare_accept(self, granted.bits(), now_ms()) }
+    }
+
+    /// `false` when no session is open.
+    pub(crate) fn change(&mut self, granted: Permissions) -> bool {
+        unsafe { bloodshare_change(self, granted.bits()) }
     }
 
     pub(crate) fn refuse(&mut self) {

@@ -1,10 +1,12 @@
 //! The page on who may come in: unattended access, two-factor, and the list of computers.
 
 use crate::State;
+use crate::tools::{KINDS, toggles};
 use crate::view::{
     BODY, HEAD, TITLE, button, card, field, ink, line, red, secret_field, sunk, urgent,
 };
 use bloodshare_session::{Access, Listed, MIN_PASSWORD, TwoFactor, Unattended};
+use bloodshare_wire::Permissions;
 use rune::{El, SecretInput, TextEdit, col, row, text};
 use std::time::Duration;
 
@@ -16,7 +18,7 @@ pub(crate) struct Page {
     password: SecretInput,
     again: SecretInput,
     /// What the new password shall allow.
-    input: bool,
+    permissions: Permissions,
     /// Shown to the person, and not in force before a code confirmed it.
     setup: Option<TwoFactor>,
     code: TextEdit,
@@ -49,11 +51,11 @@ impl State {
             self.notice = "The two passwords differ.".into();
             return;
         }
-        let input = self.page.input;
+        let permissions = self.page.permissions;
         let new = self
             .page
             .password
-            .expose_secret(|p| Unattended::new(p, input));
+            .expose_secret(|p| Unattended::new(p, permissions));
         match new {
             Ok(u) => {
                 if self.change_access(|a| a.unattended = Some(u)) {
@@ -136,9 +138,13 @@ fn head(words: &'static str) -> El {
     text(words).font(HEAD).color(ink())
 }
 
-/// What a guest may do. More kinds come with clipboard, files and sound.
-fn profile(input: bool) -> &'static str {
-    if input { "Full control" } else { "Look only" }
+/// What a guest may do besides seeing the screen, in words.
+fn profile(p: Permissions) -> String {
+    let names: Vec<_> = KINDS.iter().filter(|k| (k.2)(p)).map(|k| k.1).collect();
+    if names.is_empty() {
+        return "Look only".into();
+    }
+    names.join(", ")
 }
 
 fn unattended(s: &State) -> El {
@@ -149,7 +155,7 @@ fn unattended(s: &State) -> El {
         return card
             .child(line(format!(
                 "On, for: {}. Whoever has the password gets in without being accepted.",
-                profile(u.input)
+                profile(u.permissions)
             )))
             .child(
                 row()
@@ -157,14 +163,6 @@ fn unattended(s: &State) -> El {
                     .child(button("off", "Turn off", sunk(), State::turn_off)),
             );
     }
-    let choice = |input: bool| {
-        let fill = if s.page.input == input { red() } else { sunk() };
-        button(profile(input), profile(input), fill, move |s| {
-            s.page.input = input;
-        })
-        .role("radio")
-        .checked(s.page.input == input)
-    };
     card.child(line(format!(
         "Off. With a password of at least {MIN_PASSWORD} characters, you can open this computer \
          from elsewhere while Bloodshare runs here."
@@ -180,7 +178,12 @@ fn unattended(s: &State) -> El {
             .on_secret_edit(|s: &mut State| &mut s.page.again)
             .on_submit(|s: &mut State, _| s.turn_on()),
     )
-    .child(row().gap(12.0).child(choice(false)).child(choice(true)))
+    .child(line(
+        "Whoever has it sees the screen. What else may they use?".into(),
+    ))
+    .child(toggles("new", s.page.permissions, |s, p| {
+        s.page.permissions = p;
+    }))
     .child(row().child(button("on", "Turn on", red(), State::turn_on)))
 }
 

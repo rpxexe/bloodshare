@@ -1,5 +1,6 @@
 //! What the window shows. The colours are those of `docs/PLAN.md`; ornaments come with the theme.
 
+use crate::tools::{Side, guest_bar, guest_chat, panel_of, session_bar};
 use crate::{Looking, State, access, label};
 use bloodshare_wire::{Button, Message, Permissions};
 use rune::{
@@ -15,7 +16,7 @@ pub(crate) const BODY: TextStyle = TextStyle::new(15.0, 400.0);
 fn ground() -> Color {
     Color::srgb(0x0E0B0D)
 }
-fn panel() -> Color {
+pub(crate) fn panel() -> Color {
     Color::srgb(0x171215)
 }
 pub(crate) fn sunk() -> Color {
@@ -34,40 +35,22 @@ fn metal() -> Color {
     Color::srgb(0x3A3C42)
 }
 
-pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
+pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // What is copied here goes to the other computer only once its window is in front.
+    s.front.store(cx.window_focused(), Ordering::Relaxed);
     let page = match &s.looking {
         Some(l) if l.open.is_some() => session(l),
         _ if s.page.open => scrolled("access", access::page(s)),
         _ => scrolled("home", home(s)),
     };
     let mut all = col().w_full().h_full().fill(ground());
-    if let Some((name, key)) = &s.guest {
-        all = all.child(
-            bar(red())
-                .child(
-                    text(format!("{name} is connected to this computer. Key {key}"))
-                        .font(BODY)
-                        .color(ink())
-                        .grow(1.0),
-                )
-                .children((!s.access.is_listed(*key)).then(|| {
-                    button("list-guest", "Add to list", sunk(), |s| {
-                        if let Some((name, key)) = s.guest.clone() {
-                            s.change_access(|a| a.put(key, name, false));
-                        }
-                    })
-                }))
-                .child(button("end-guest", "End session", sunk(), |s| {
-                    if let Some(h) = &s.host {
-                        h.end_session();
-                    }
-                })),
-        );
+    if let Some(g) = &s.guest {
+        all = all.child(guest_bar(s, g));
     }
     all.child(page)
 }
 
-fn bar(fill: Color) -> El {
+pub(crate) fn bar(fill: Color) -> El {
     row()
         .w_full()
         .px(16.0)
@@ -79,13 +62,14 @@ fn bar(fill: Color) -> El {
 
 pub(crate) fn button(
     key: impl ToString,
-    label: &'static str,
+    label: impl Into<String>,
     fill: Color,
     act: impl Fn(&mut State) + 'static,
 ) -> El {
+    let label = label.into();
     el().key(key.to_string())
         .role("button")
-        .label(label)
+        .label(label.clone())
         .focusable(true)
         .h(40.0)
         .px(16.0)
@@ -235,6 +219,11 @@ pub(crate) fn urgent(s: &State, mut page: El) -> El {
                     }
                 )))
                 .child(line(r.key.to_string()))
+                .child(line(
+                    "Control includes the clipboard, sound, files, recording and restarting. You \
+                     can change that while they are here."
+                        .into(),
+                ))
                 .child(
                     row()
                         .gap(12.0)
@@ -247,10 +236,10 @@ pub(crate) fn urgent(s: &State, mut page: El) -> El {
                         }))
                         .child(button("refuse", "Refuse", sunk(), |s| s.answer(None)))
                         .child(button("look", "Let them look", sunk(), |s| {
-                            s.answer(Some(Permissions { input: false }));
+                            s.answer(Some(Permissions::LOOK));
                         }))
                         .child(button("control", "Let them control", red(), |s| {
-                            s.answer(Some(Permissions { input: true }));
+                            s.answer(Some(Permissions::CONTROL));
                         })),
                 ),
         );
@@ -270,6 +259,9 @@ pub(crate) fn urgent(s: &State, mut page: El) -> El {
                         .child(button("trust", "Trust the new key", sunk(), State::trust_changed)),
                 ),
         );
+    }
+    if let Some(g) = s.guest.as_ref().filter(|g| g.chat.open) {
+        page = page.child(guest_chat(g));
     }
     if !s.notice.is_empty() {
         page = page.child(
@@ -308,6 +300,11 @@ fn other(s: &State) -> El {
         } else {
             format!("Connecting to {}.", label(&l.target))
         }));
+        // Not to be seen: it readies the graphics card, see `connect_to`.
+        other = other.child(
+            el().size(2.0, 2.0)
+                .native_surface(&l.surface, SurfaceFit::Fit),
+        );
         if let Some(k) = l.key {
             other = other.child(line(format!("Its key is {k}")));
         }
@@ -322,9 +319,12 @@ fn other(s: &State) -> El {
         .w_full()
         .on_edit(|s: &mut State| &mut s.target)
         .on_submit(|s: &mut State, _| s.connect());
-    other
-        .child(field)
-        .child(row().child(button("connect", "Connect", red(), State::connect)))
+    other.child(field).child(
+        row()
+            .gap(12.0)
+            .child(button("connect", "Connect", red(), State::connect))
+            .child(button("wake", "Wake up", sunk(), State::wake_up)),
+    )
 }
 
 /// For when nobody is at the other computer.
@@ -364,7 +364,6 @@ fn session(l: &Looking) -> El {
     let mut screen = el()
         .key("screen")
         .label("Screen of the other computer")
-        .w_full()
         .grow(1.0)
         .shrink()
         .min_h(0.0)
@@ -374,10 +373,19 @@ fn session(l: &Looking) -> El {
         screen = screen
             .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
             .on_pointer_move_local(|s: &mut State, p, tx| {
-                s.point(p.x, p.y, p.w, p.h);
+                // The pointer there would run along with the pen.
+                if s.looking.as_ref().is_some_and(|l| !l.tools.drawing) {
+                    s.point(p.x, p.y, p.w, p.h);
+                }
                 tx.live_only();
             })
             .on_drag(|s: &mut State, d: &mut Drag, tx| {
+                if s.looking.as_ref().is_some_and(|l| l.tools.drawing) {
+                    if tx.button() == PointerButton::Primary {
+                        s.draw(d.phase == Phase::Down, d.x, d.y, d.w, d.h);
+                    }
+                    return tx.live_only();
+                }
                 s.point(d.x, d.y, d.w, d.h);
                 let button = match tx.button() {
                     PointerButton::Primary => Button::Left,
@@ -408,32 +416,41 @@ fn session(l: &Looking) -> El {
         .grow(1.0)
         .shrink()
         .min_h(0.0)
+        .child(session_bar(l, format!("{what} {}", label(&l.target))))
+        .children((!l.news.is_empty()).then(|| bar(panel()).child(line(l.news.clone()))))
         .child(
-            bar(panel())
-                .child(
-                    text(format!("{what} {}", label(&l.target)))
-                        .font(BODY)
-                        .color(ink())
-                        .grow(1.0),
-                )
-                .child(button("leave", "End session", red(), |s| s.looking = None)),
+            row()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(screen.w(0.0).h_full())
+                .children((l.side != Side::None).then(|| panel_of(l))),
         )
-        .child(screen)
 }
 
 impl State {
-    fn tell(&self, message: Message) {
+    pub(crate) fn tell(&self, message: Message) {
         if let Some(l) = &self.looking {
             l.out.send(message).ok();
         }
     }
 
     fn point(&self, x: f32, y: f32, w: f32, h: f32) {
-        let Some(l) = &self.looking else { return };
-        let size = l.size.load(Ordering::Relaxed);
-        if let Some((x, y)) = place(x, y, w, h, (size >> 32) as f32, size as u32 as f32) {
+        if let Some((x, y)) = self.on_picture(x, y, w, h) {
             self.tell(Message::PointerTo { x, y });
         }
+    }
+
+    fn draw(&self, begins: bool, x: f32, y: f32, w: f32, h: f32) {
+        if let Some((x, y)) = self.on_picture(x, y, w, h) {
+            self.tell(Message::Draw { begins, x, y });
+        }
+    }
+
+    fn on_picture(&self, x: f32, y: f32, w: f32, h: f32) -> Option<(u16, u16)> {
+        let size = self.looking.as_ref()?.size.load(Ordering::Relaxed);
+        place(x, y, w, h, (size >> 32) as f32, size as u32 as f32)
     }
 }
 
@@ -477,22 +494,14 @@ mod tests {
     fn looking(input: bool) -> (Runtime<State>, mpsc::Receiver<Message>) {
         let (out, heard) = mpsc::channel();
         let mut state = State::new(None, String::new());
-        state.looking = Some(Looking {
-            attempt: 1,
-            target: Target::Address("10.0.0.1:1".parse().unwrap()),
-            key: None,
-            open: Some(Permissions { input }),
-            asking: true,
-            password_opens: None,
-            password: rune::SecretInput::default(),
-            code: rune::TextEdit::default(),
-            answer: String::new(),
-            out,
-            surface: NativeSurface::new(),
-            size: Arc::new(AtomicU64::new(1920 << 32 | 1080)),
-            _keys: None,
-            _viewer: None,
+        let target = Target::Address("10.0.0.1:1".parse().unwrap());
+        let size = Arc::new(AtomicU64::new(1920 << 32 | 1080));
+        let mut l = Looking::new(1, target, out, NativeSurface::new(), size);
+        l.open = Some(Permissions {
+            input,
+            ..Permissions::ALL
         });
+        state.looking = Some(l);
         let mut rt = Runtime::new(
             state,
             view,
@@ -525,6 +534,55 @@ mod tests {
             let press = |down| Message::PointerButton { button: sent, down };
             assert_eq!(presses, [press(true), press(false)], "{button:?}");
         }
+    }
+
+    #[test]
+    fn a_pen_draws_and_does_not_click() {
+        let (mut rt, heard) = looking(true);
+        let l = rt.state.looking.as_mut().unwrap();
+        (l.tools.drawing, l.side) = (true, Side::Tools);
+        rt.invalidate();
+        rt.frame(0.1);
+        rt.pointer_down(300.0, 300.0);
+        rt.pointer_move(320.0, 300.0);
+        rt.pointer_up(320.0, 300.0);
+        rt.frame(0.1);
+        let lines: Vec<_> = heard
+            .try_iter()
+            .map(|m| match m {
+                Message::Draw { begins, .. } => begins,
+                m => panic!("{m:?}"),
+            })
+            .collect();
+        assert!(lines.len() > 1 && lines[0] && !lines[1..].contains(&true));
+    }
+
+    #[test]
+    fn a_long_folder_and_the_chat_are_shown_beside_the_picture() {
+        let (mut rt, heard) = looking(true);
+        let l = rt.state.looking.as_mut().unwrap();
+        l.side = Side::Files;
+        l.look_into("C:\\".into());
+        let entry = |i| bloodshare_wire::Entry {
+            name: format!("folder {i}"),
+            folder: true,
+            size: 0,
+        };
+        l.folder
+            .show("C:\\".into(), (0..5000).map(entry).collect(), None);
+        rt.invalidate();
+        rt.frame(0.1);
+        heard.try_iter().for_each(drop);
+        // The first row, right of the picture and below the bar, the path and the buttons.
+        rt.pointer_down(700.0, 185.0);
+        rt.pointer_up(700.0, 185.0);
+        rt.frame(0.1);
+        let asked: Vec<_> = heard.try_iter().collect();
+        let path = "C:\\folder 0".into();
+        assert_eq!(asked, [Message::ListFolder { path }]);
+        rt.state.looking.as_mut().unwrap().side = Side::Chat;
+        rt.invalidate();
+        rt.frame(0.1);
     }
 
     #[test]

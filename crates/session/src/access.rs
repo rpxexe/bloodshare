@@ -39,14 +39,15 @@ pub struct Listed {
 pub struct Unattended {
     /// Salted Argon2id, with its settings.
     hash: String,
-    pub input: bool,
+    #[serde(flatten)]
+    pub permissions: Permissions,
     #[serde(default)]
     pub two_factor: Option<TwoFactor>,
 }
 
 impl Unattended {
     /// Takes a moment: the hash is slow on purpose.
-    pub fn new(password: &str, input: bool) -> Result<Self, String> {
+    pub fn new(password: &str, permissions: Permissions) -> Result<Self, String> {
         let length = password.chars().count();
         if length < MIN_PASSWORD {
             return Err(format!(
@@ -61,7 +62,7 @@ impl Unattended {
             .map_err(|e| format!("The password cannot be stored: {e}"))?;
         Ok(Self {
             hash: hash.to_string(),
-            input,
+            permissions,
             two_factor: None,
         })
     }
@@ -119,8 +120,7 @@ impl Access {
             None => Some(last_code),
             Some(t) => t.check(code, last_code),
         };
-        let permissions = Permissions { input: u.input };
-        step.filter(|_| right).map(|step| (permissions, step))
+        step.filter(|_| right).map(|step| (u.permissions, step))
     }
 }
 
@@ -212,12 +212,12 @@ mod tests {
 
     #[test]
     fn both_the_password_and_the_code_must_be_right() {
-        assert!(Unattended::new("too short", true).is_err());
+        assert!(Unattended::new("too short", Permissions::ALL).is_err());
         let mut access = Access {
-            unattended: Some(Unattended::new("a long password", true).unwrap()),
+            unattended: Some(Unattended::new("a long password", Permissions::ALL).unwrap()),
             ..Access::default()
         };
-        let open = |a: &Access, p: &str, c: &str| a.unlock(p, c, 0).map(|o| o.0.input);
+        let open = |a: &Access, p: &str, c: &str| a.unlock(p, c, 0).map(|o| o.0.files);
         assert_eq!(open(&access, "a long password", ""), Some(true));
         assert_eq!(open(&access, "a long passwore", ""), None);
         assert_eq!(open(&Access::default(), "", ""), None);

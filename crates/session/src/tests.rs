@@ -1,10 +1,13 @@
 //! Both sides on this computer. They look at the real screen, and never touch the real mouse or
 //! keyboard: what a guest does is only noted.
 
-use super::*;
+use super::{TransferState as State, *};
 use bloodshare_server::Server;
-use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, Secret, ServerAddress};
+use bloodshare_wire::{
+    DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
+};
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -19,6 +22,17 @@ struct Rig {
     address: SocketAddr,
 }
 
+impl Drop for Rig {
+    /// Waits until the session has let go of the screen, which the next test needs.
+    fn drop(&mut self) {
+        self.host.end_session();
+        let until = Instant::now() + LONG;
+        while self.host.shared.open.load(Ordering::Relaxed) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn rig() -> Rig {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -30,7 +44,7 @@ fn rig() -> Rig {
         Arc::new(move |e| {
             event.send(e).ok();
         }),
-        Arc::new(move || {
+        Arc::new(move |_, _| {
             let did = did.clone();
             Box::new(move |m| {
                 did.send(m.clone()).ok();
@@ -100,7 +114,7 @@ fn an_accepted_viewer_sees_the_screen_and_its_input_counts_until_the_host_ends_i
     let (viewer, seen) = rig.viewer();
     let request = rig.asked();
     assert_eq!(request.name, "Desk");
-    request.accept(Permissions { input: true });
+    request.accept(Permissions::ALL);
     wait(
         &seen,
         "opening",
@@ -136,7 +150,7 @@ fn a_viewer_who_may_only_look_cannot_use_the_mouse_and_leaving_frees_the_place()
     let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
     let rig = rig();
     let (viewer, seen) = rig.viewer();
-    rig.asked().accept(Permissions { input: false });
+    rig.asked().accept(Permissions::LOOK);
     wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
     viewer.send(MOVE);
     let (_second, second_seen) = rig.viewer();
@@ -184,7 +198,7 @@ fn a_refused_viewer_is_told_and_sees_nothing_and_one_who_leaves_takes_the_questi
         rig.events.recv_timeout(LONG),
         Ok(HostEvent::Withdrawn)
     ));
-    request.accept(Permissions { input: true });
+    request.accept(Permissions::ALL);
     assert!(rig.events.recv_timeout(Duration::from_millis(500)).is_err());
 }
 
@@ -273,7 +287,7 @@ fn a_call_by_id_goes_through_the_server_when_there_is_no_direct_way() {
     let request = rig.asked();
     assert_eq!(request.address, None);
     assert_eq!(shown.recv().unwrap(), rig.host.shared.me.public());
-    request.accept(Permissions { input: true });
+    request.accept(Permissions::ALL);
     wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
     viewer.send(MOVE);
     assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
@@ -358,7 +372,7 @@ fn the_password_opens_with_nobody_there_and_wrong_ones_soon_cost_time() {
     let rig = rig();
     let friend = Identity::generate().unwrap();
     let mut access = Access {
-        unattended: Some(Unattended::new("open sesame now", false).unwrap()),
+        unattended: Some(Unattended::new("open sesame now", Permissions::LOOK).unwrap()),
         ..Access::default()
     };
     access.put(friend.public(), "Friend".into(), false);
@@ -428,4 +442,442 @@ fn a_password_that_was_not_asked_for_opens_nothing() {
         assert!(!matches!(e, ViewerEvent::Opened(_)));
         matches!(e, ViewerEvent::Wrong { .. })
     });
+}
+
+fn next<T>(
+    events: &mpsc::Receiver<ViewerEvent>,
+    what: &str,
+    pick: impl Fn(ViewerEvent) -> Option<T>,
+) -> T {
+    let until = Instant::now() + LONG;
+    while let Ok(e) = events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        if let ViewerEvent::Failed(why) = &e {
+            panic!("waiting for {what}: {why}");
+        }
+        if let Some(t) = pick(e) {
+            return t;
+        }
+    }
+    panic!("no {what}");
+}
+
+/// How the transfer ended.
+fn end_of(events: &mpsc::Receiver<ViewerEvent>, id: u32) -> State {
+    next(events, "end of a transfer", |e| match e {
+        ViewerEvent::Transfer(t) if t.id == id && t.state != State::Going => Some(t.state),
+        _ => None,
+    })
+}
+
+#[test]
+fn files_go_both_ways_whole_and_never_over_another_or_without_permission() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = std::env::temp_dir().join(format!("bloodshare-files-{}", std::process::id()));
+    let (here, there) = (root.join("here"), root.join("there"));
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(there.join("sub")).unwrap();
+    // More than is under way at once, and no round number.
+    let big: Vec<u8> = (0..700_001_u32).map(|i| ((i * 31) >> 3) as u8).collect();
+    std::fs::write(there.join("big.bin"), &big).unwrap();
+    std::fs::write(here.join("big.bin"), "mine").unwrap();
+    std::fs::write(here.join("empty.txt"), "").unwrap();
+    let folder = there.to_str().unwrap().to_owned();
+
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    let listing = || {
+        viewer.send(Message::ListFolder {
+            path: folder.clone(),
+        });
+        next(&seen, "folder", |e| match e {
+            ViewerEvent::Folder {
+                entries, problem, ..
+            } => Some((entries, problem)),
+            _ => None,
+        })
+    };
+    let (entries, problem) = listing();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| (&*e.name, e.folder, e.size))
+        .collect();
+    assert_eq!(names[0].0, "sub");
+    assert_eq!(names[1], ("big.bin", false, 700_001));
+    assert_eq!(problem, None);
+
+    let id = viewer.take(format!("{folder}\\big.bin"), false, here.clone());
+    let State::Done(Some(path)) = end_of(&seen, id) else {
+        panic!("not taken")
+    };
+    assert_eq!(path, here.join("big (1).bin"));
+    assert!(std::fs::read(&path).unwrap() == big);
+    assert_eq!(std::fs::read(here.join("big.bin")).unwrap(), b"mine");
+
+    let id = viewer.leave(path, folder.clone());
+    assert_eq!(end_of(&seen, id), State::Done(None));
+    assert!(std::fs::read(there.join("big (1).bin")).unwrap() == big);
+    let id = viewer.leave(here.join("empty.txt"), folder.clone());
+    assert_eq!(end_of(&seen, id), State::Done(None));
+    assert_eq!(std::fs::read(there.join("empty.txt")).unwrap(), b"");
+    let id = viewer.take(format!("{folder}\\missing"), false, here.clone());
+    assert!(matches!(end_of(&seen, id), State::Failed(_)));
+
+    let less = Permissions {
+        files: false,
+        ..Permissions::ALL
+    };
+    assert!(rig.host.allow(less));
+    wait(
+        &seen,
+        "less",
+        |e| matches!(e, ViewerEvent::Allowed(p) if *p == less),
+    );
+    let id = viewer.leave(here.join("big.bin"), folder.clone());
+    assert!(matches!(end_of(&seen, id), State::Failed(_)));
+    let id = viewer.take(format!("{folder}\\big.bin"), false, here.clone());
+    assert!(matches!(end_of(&seen, id), State::Failed(_)));
+    let (entries, problem) = listing();
+    assert!(entries.is_empty() && problem.is_some());
+    let count = |p: &std::path::Path| std::fs::read_dir(p).unwrap().count();
+    assert_eq!(
+        (count(&here), count(&there)),
+        (3, 4),
+        "nothing half is left"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn whole_folders_go_both_ways_and_things_there_can_be_made_and_renamed() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = std::env::temp_dir().join(format!("bloodshare-tree-{}", std::process::id()));
+    let (here, there) = (root.join("here"), root.join("there"));
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(there.join("box\\deep\\er")).unwrap();
+    std::fs::create_dir_all(there.join("box\\empty")).unwrap();
+    // More than go at once.
+    for i in 0..30 {
+        std::fs::write(there.join(format!("box\\{i}.txt")), i.to_string()).unwrap();
+    }
+    std::fs::write(there.join("box\\deep\\er\\x.bin"), vec![7; 100_000]).unwrap();
+    let folder = there.to_str().unwrap().to_owned();
+    let same = |a: &std::path::Path| {
+        (0..30)
+            .all(|i| std::fs::read_to_string(a.join(format!("{i}.txt"))).unwrap() == i.to_string())
+            && std::fs::read(a.join("deep\\er\\x.bin")).unwrap() == vec![7; 100_000]
+            && a.join("empty").is_dir()
+    };
+
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    let id = viewer.take(format!("{folder}\\box"), true, here.clone());
+    assert_eq!(end_of(&seen, id), State::Done(Some(here.join("box"))));
+    assert!(same(&here.join("box")));
+
+    std::fs::rename(here.join("box"), here.join("back")).unwrap();
+    let id = viewer.leave(here.join("back"), folder.clone());
+    assert_eq!(end_of(&seen, id), State::Done(None));
+    assert!(same(&there.join("back")));
+    let id = viewer.take(format!("{folder}\\nothing"), true, here.clone());
+    assert!(matches!(end_of(&seen, id), State::Failed(_)));
+
+    let after = |m: Message| {
+        viewer.send(m);
+        next(&seen, "folder", |e| match e {
+            ViewerEvent::Folder {
+                path,
+                entries,
+                problem,
+            } => {
+                assert_eq!(path, folder);
+                let names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+                Some((names, problem.is_some()))
+            }
+            _ => None,
+        })
+    };
+    let path = |name: &str| format!("{folder}\\{name}");
+    let make = |name: &str| Message::MakeFolder {
+        path: path(name),
+        show: true,
+    };
+    let rename = |from: &str, to: &str| Message::Rename {
+        path: path(from),
+        name: to.into(),
+    };
+    let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(after(make("new")), (names(&["back", "box", "new"]), false));
+    assert_eq!(after(make("new")), (names(&["back", "box", "new"]), true));
+    let two = names(&["back", "box", "newer"]);
+    assert_eq!(after(rename("new", "newer")), (two.clone(), false));
+    for (from, to) in [("newer", "box"), ("newer", "..\\out"), ("gone", "a")] {
+        assert_eq!(after(rename(from, to)), (two.clone(), true), "{from} {to}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn chat_and_settings_work_and_what_is_taken_away_counts_at_once() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    assert!(!rig.host.allow(Permissions::ALL), "nobody is here");
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    let displays = next(&seen, "displays", |e| match e {
+        ViewerEvent::Displays(n) => Some(n),
+        _ => None,
+    });
+    assert!(displays >= 1);
+    rig.host.chat("hello".into());
+    wait(
+        &seen,
+        "chat",
+        |e| matches!(e, ViewerEvent::Chat(t) if t == "hello"),
+    );
+    viewer.send(Message::Chat {
+        text: "hi\x07\nyou".into(),
+    });
+    let heard = std::iter::from_fn(|| rig.events.recv_timeout(LONG).ok())
+        .find_map(|e| match e {
+            HostEvent::Chat(t) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(heard, "hi\nyou");
+
+    // The picture goes on after each change, and one that does not exist gives the main display.
+    for quality in [Quality::Fast, Quality::Sharp] {
+        viewer.send(Message::SetQuality { quality });
+        for _ in 0..6 {
+            wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+        }
+    }
+    viewer.send(Message::ShowDisplay { index: 200 });
+    for _ in 0..6 {
+        wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+    }
+    assert_eq!(
+        rig.done.recv_timeout(LONG).unwrap(),
+        Message::ShowDisplay { index: 200 }
+    );
+
+    let paste = Message::Clipboard { text: "x".into() };
+    viewer.send(paste.clone());
+    assert_eq!(rig.done.recv_timeout(LONG).unwrap(), paste);
+    viewer.send(MOVE);
+    assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
+    assert!(rig.host.allow(Permissions::LOOK));
+    viewer.send(paste);
+    viewer.send(MOVE);
+    // Said again to the fresh hands, so that they know the display.
+    assert_eq!(
+        rig.done.recv_timeout(LONG).unwrap(),
+        Message::ShowDisplay { index: 200 }
+    );
+    assert!(rig.done.recv_timeout(Duration::from_millis(500)).is_err());
+}
+
+/// Plays a tone too quiet to hear. Run with `--ignored` on a computer with speakers.
+#[test]
+#[ignore = "needs speakers"]
+fn sound_comes_only_when_wanted_and_allowed() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let mut stream = std::net::TcpStream::connect(rig.address).unwrap();
+    let me = Identity::generate().unwrap();
+    let opened = bloodshare_wire::connect(&mut stream, &me, bloodshare_wire::Purpose::Session);
+    let (_, mut sender, mut receiver) = opened.unwrap();
+    let name = "Ear".into();
+    sender.send(&mut stream, &Message::Ask { name }).unwrap();
+    rig.asked().accept(Permissions::ALL);
+    let mut speaker = bloodshare_host::Speaker::open().unwrap();
+    let tone: Vec<i16> = (0..9600)
+        .flat_map(|i| [if i / 48 % 2 == 0 { 8 } else { -8 }; 2])
+        .collect();
+    let mut count = |set: &dyn Fn(&mut bloodshare_wire::Sender, &mut std::net::TcpStream)| {
+        set(&mut sender, &mut stream);
+        let (begin, mut sounds) = (Instant::now(), 0);
+        while begin.elapsed() < Duration::from_secs(2) {
+            if speaker.left().unwrap() < Duration::from_millis(50) {
+                speaker.play(&tone).unwrap();
+            }
+            match receiver.receive(&mut stream).unwrap() {
+                Message::Sound { .. } if begin.elapsed() > Duration::from_millis(500) => {
+                    sounds += 1;
+                }
+                Message::Video { .. } => sender.send(&mut stream, &Message::Seen).unwrap(),
+                _ => {}
+            }
+        }
+        sounds
+    };
+    assert_eq!(count(&|_, _| ()), 0, "not wanted");
+    let on = |s: &mut bloodshare_wire::Sender, to: &mut std::net::TcpStream| {
+        s.send(to, &Message::WantSound { on: true }).unwrap();
+    };
+    assert!(count(&on) > 20);
+    rig.host.allow(Permissions::LOOK);
+    assert_eq!(count(&|_, _| ()), 0, "not allowed");
+}
+
+#[test]
+fn a_tunnel_carries_both_ways_and_needs_permission() {
+    use std::io::{Read, Write};
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    // Sends back what it hears, and one word more once the other side has finished.
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in echo.incoming() {
+            let mut s = s.unwrap();
+            std::thread::spawn(move || {
+                let mut to = s.try_clone().unwrap();
+                std::io::copy(&mut s, &mut to).ok();
+                to.write_all(b"bye").ok();
+            });
+        }
+    });
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    let tunnel = viewer.tunnel(0, "127.0.0.1".into(), port).unwrap();
+    let through = |data: Vec<u8>| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", tunnel.port)).unwrap();
+        s.set_read_timeout(Some(LONG)).unwrap();
+        let mut to = s.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            to.write_all(&data).ok();
+            to.shutdown(std::net::Shutdown::Write).ok();
+        });
+        let mut back = Vec::new();
+        let result = s.read_to_end(&mut back);
+        writer.join().unwrap();
+        result.map(|_| back)
+    };
+    // More than is under way at once.
+    let data: Vec<u8> = (0..1_000_000_u32).map(|i| (i >> 4) as u8).collect();
+    let back = through(data.clone()).unwrap();
+    assert!(back.len() == data.len() + 3 && back.starts_with(&data) && back.ends_with(b"bye"));
+
+    let nowhere = viewer.tunnel(0, "127.0.0.1".into(), 1).unwrap();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", nowhere.port)).unwrap();
+    s.set_read_timeout(Some(LONG)).unwrap();
+    assert!(!matches!(s.read(&mut [0]), Ok(1..)));
+
+    // One that is open ends as soon as it is no longer allowed.
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", tunnel.port)).unwrap();
+    s.set_read_timeout(Some(LONG)).unwrap();
+    s.write_all(b"x").unwrap();
+    assert_eq!(s.read(&mut [0]).unwrap(), 1);
+    assert!(rig.host.allow(Permissions::CONTROL));
+    assert!(!matches!(s.read(&mut [0]), Ok(1..)));
+    assert!(!through(b"hello".to_vec()).is_ok_and(|b| !b.is_empty()));
+}
+
+#[test]
+fn a_picture_and_a_recording_are_kept_and_the_computer_describes_itself() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = std::env::temp_dir().join(format!("bloodshare-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+    let kept = |what| {
+        next(&seen, what, |e| match e {
+            ViewerEvent::Kept(r) => Some(r.unwrap()),
+            _ => None,
+        })
+    };
+    let (png, mp4) = (folder.join("a.png"), folder.join("a.mp4"));
+    viewer.save_picture(png.clone());
+    assert_eq!(kept("a picture"), png);
+    viewer.record(Some(mp4.clone()));
+    std::thread::sleep(Duration::from_millis(1500));
+    viewer.record(None);
+    assert_eq!(kept("a recording"), mp4);
+    assert!(
+        std::fs::read(&mp4)
+            .unwrap()
+            .windows(4)
+            .any(|w| w == b"moov")
+    );
+    // Also when the session ends in between.
+    let second = folder.join("b.mp4");
+    viewer.record(Some(second.clone()));
+    std::thread::sleep(Duration::from_millis(1500));
+    viewer.send(Message::AskInformation);
+    let lines = next(&seen, "information", |e| match e {
+        ViewerEvent::Information(l) => Some(l),
+        _ => None,
+    });
+    assert!(lines.len() > 5);
+    rig.host.end_session();
+    assert_eq!(kept("the last recording"), second);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn locking_drawing_and_hiding_need_their_own_permission() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    let draw = Message::Draw {
+        begins: true,
+        x: 1,
+        y: 2,
+    };
+    let all = [
+        (draw, 0),
+        (Message::SetPrivacy { on: true }, 7),
+        (Message::Lock, 6),
+        (Message::Restart, 6),
+    ];
+    for (m, bit) in &all {
+        viewer.send(m.clone());
+        assert_eq!(rig.done.recv_timeout(LONG).unwrap(), *m);
+        rig.host.allow(Permissions::from_bits(0xFF & !(1 << bit)));
+        viewer.send(m.clone());
+        // New hands were made, as the old ones may hold something.
+        let shown = rig.done.recv_timeout(LONG).unwrap();
+        assert_eq!(shown, Message::ShowDisplay { index: 0 });
+        assert!(rig.done.recv_timeout(Duration::from_millis(300)).is_err());
+        rig.host.allow(Permissions::ALL);
+    }
+}
+
+#[test]
+fn an_expected_computer_comes_in_once_without_a_question() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = rig();
+    let me = || Identity::generate().unwrap();
+    let friend = me();
+    let copy = || Identity::from_parts(friend.private(), &friend.public().0).unwrap();
+    let mut closed = Access::closed();
+    closed.only_listed = true;
+    rig.host.set_access(closed);
+    rig.host.expect(friend.public(), Permissions::LOOK);
+    let (_stranger, seen) = rig.viewer();
+    wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
+    let (viewer, seen) = rig.viewer_as(copy());
+    let look = Permissions::LOOK;
+    wait(
+        &seen,
+        "opening",
+        |e| matches!(e, ViewerEvent::Opened(p) if *p == look),
+    );
+    drop(viewer);
+    while !matches!(
+        rig.events.recv_timeout(LONG).unwrap(),
+        HostEvent::Closed { .. }
+    ) {}
+    let (_again, seen) = rig.viewer_as(copy());
+    wait(&seen, "refusal", |e| matches!(e, ViewerEvent::Refused));
 }

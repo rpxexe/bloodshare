@@ -17,7 +17,7 @@ pub enum Purpose {
 impl Purpose {
     fn prologue(self) -> &'static [u8] {
         match self {
-            Self::Session => b"bloodshare/2",
+            Self::Session => b"bloodshare/3",
             Self::Server => b"bloodshare-server/1",
         }
     }
@@ -36,6 +36,9 @@ pub enum Error {
     Io(io::Error),
     /// The other side sent something that does not decrypt, or not as this protocol has it.
     Crypto(snow::Error),
+    /// It cannot even begin to talk to this one.
+    Version,
+    /// Also something that only a later version knows. The channel can still be used after it.
     Malformed,
     TooLong,
 }
@@ -45,6 +48,10 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "connection failed: {e}"),
             Self::Crypto(e) => write!(f, "encryption failed: {e}"),
+            Self::Version => f.write_str(
+                "the other side has a version of Bloodshare that does not fit this one, \
+                 so update both",
+            ),
             Self::Malformed => f.write_str("the other computer sent a malformed message"),
             Self::TooLong => f.write_str("message is too long"),
         }
@@ -179,7 +186,8 @@ fn handshake<S: Read + Write>(
             stream.flush()?;
         } else {
             let packet = read_packet(stream)?;
-            noise.read_message(&packet, &mut buffer)?;
+            let read = noise.read_message(&packet, &mut buffer);
+            read.map_err(|_| Error::Version)?;
         }
     }
     let peer = noise.get_remote_static().ok_or(Error::Malformed)?;
@@ -235,7 +243,7 @@ impl Sender {
     }
 }
 
-/// The receiving half. After an error the channel is of no more use.
+/// The receiving half. After an error other than [`Error::Malformed`] the channel is of no more use.
 pub struct Receiver {
     noise: Arc<StatelessTransportState>,
     /// Counted here and never sent, so a repeated, dropped or moved packet does not decrypt.

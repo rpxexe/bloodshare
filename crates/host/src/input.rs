@@ -1,5 +1,9 @@
+use crate::{Display, displays};
 use bloodshare_wire::{Button, Message};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 /// Moves the mouse and keyboard for a guest. Whether the guest may is for the caller to check.
 ///
@@ -10,6 +14,8 @@ pub struct Input {
     /// What the guest holds down. Let go when the session ends, however it ends.
     buttons: Vec<Button>,
     keys: Vec<(u16, bool)>,
+    /// The display that the guest sees.
+    display: usize,
 }
 
 impl Default for Input {
@@ -18,6 +24,7 @@ impl Default for Input {
             send,
             buttons: Vec::new(),
             keys: Vec::new(),
+            display: 0,
         }
     }
 }
@@ -27,9 +34,14 @@ impl Input {
     pub fn apply(&mut self, message: &Message) -> bool {
         match *message {
             Message::PointerTo { x, y } => {
-                let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-                (self.send)(&[mouse(x.into(), y.into(), 0, flags)]);
+                // Asked for each time, as displays come and go. It takes some microseconds.
+                let Some((x, y)) = on_desktop(self.display, x, y) else {
+                    return true;
+                };
+                let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                (self.send)(&[mouse(x, y, 0, flags)]);
             }
+            Message::ShowDisplay { index } => self.display = index.into(),
             Message::PointerButton { button, down } => {
                 self.buttons.retain(|b| *b != button);
                 if down {
@@ -70,6 +82,36 @@ impl Drop for Input {
             (self.send)(&all);
         }
     }
+}
+
+fn on_desktop(display: usize, x: u16, y: u16) -> Option<(i32, i32)> {
+    let all = displays().ok()?;
+    let d: &Display = all.get(display).or(all.first())?;
+    // SAFETY: plain calls.
+    let of = |i| unsafe { GetSystemMetrics(i) };
+    Some((
+        absolute(
+            x,
+            d.left,
+            d.width,
+            of(SM_XVIRTUALSCREEN),
+            of(SM_CXVIRTUALSCREEN),
+        ),
+        absolute(
+            y,
+            d.top,
+            d.height,
+            of(SM_YVIRTUALSCREEN),
+            of(SM_CYVIRTUALSCREEN),
+        ),
+    ))
+}
+
+/// From 0 to 65535 over one display to 0 to 65535 over the whole desktop, at the middle of the
+/// pixel, so that Windows does not round to the one before.
+fn absolute(at: u16, start: i32, length: i32, all_start: i32, all: i32) -> i32 {
+    let pixel = i64::from(at) * i64::from(length - 1) / 65535 + i64::from(start - all_start);
+    ((pixel * 65536 + 32768) / i64::from(all.max(1))) as i32
 }
 
 fn send(inputs: &[INPUT]) {
@@ -153,6 +195,22 @@ mod tests {
         button: Button::Left,
         down: true,
     };
+
+    #[test]
+    fn the_pointer_lands_on_the_pixel_of_the_right_display() {
+        // Windows turns the number back into a pixel like this.
+        let pixel = |n: i32, all_start, all| (i64::from(n) * all / 65536) as i32 + all_start;
+        // 1920 wide at the origin, with one of 1280 to its left.
+        for (at, start, length, want) in [
+            (0, 0, 1920, 0),
+            (65535, 0, 1920, 1919),
+            (0, -1280, 1280, -1280),
+            (65535, -1280, 1280, -1),
+        ] {
+            let n = absolute(at, start, length, -1280, 3200);
+            assert_eq!(pixel(n, -1280, 3200), want);
+        }
+    }
 
     #[test]
     fn what_is_still_held_is_let_go_at_the_end() {
