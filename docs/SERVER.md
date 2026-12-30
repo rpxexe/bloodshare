@@ -28,4 +28,5 @@ in place of `YOUR-SERVER`, and paste the line under "Server" in Bloodshare on ev
 
 One network may hold 64 lines open, start 120 a minute, make 30 calls a minute and get 20 new IDs
 an hour. The server holds 4096 lines in all. Anyone who can reach the server can get an ID; to be
-let in to a computer, they still need the person there to accept.
+let in to a computer, they still need the person there to accept, or that computer's password if
+it has one.

@@ -1,13 +1,14 @@
 #![windows_subsystem = "windows"]
 
+mod access;
 mod store;
 mod view;
 
 use bloodshare_host::KeyGrab;
-use bloodshare_session::{Host, HostEvent, Online, Request, Target, Viewer, ViewerEvent};
-use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, ServerAddress};
+use bloodshare_session::{Access, Host, HostEvent, Online, Request, Target, Viewer, ViewerEvent};
+use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, Secret, ServerAddress};
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
-use rune::{AppSpec, NativeSurface, TextEdit, Tx, Waker};
+use rune::{AppSpec, NativeSurface, SecretInput, TextEdit, Tx, Waker};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -31,6 +32,8 @@ struct State {
     /// Where others reach this computer, or why they cannot.
     address: Result<IpAddr, String>,
     server: Option<Server>,
+    access: Access,
+    page: access::Page,
     server_line: TextEdit,
     events: (mpsc::Sender<Event>, mpsc::Receiver<Event>),
     wake: Option<Waker>,
@@ -83,6 +86,12 @@ struct Looking {
     /// Set once the other side let us in.
     open: Option<Permissions>,
     asking: bool,
+    /// The other side takes a password too; `true` when it also wants a code.
+    password_opens: Option<bool>,
+    password: SecretInput,
+    code: TextEdit,
+    /// What came of the last password.
+    answer: String,
     out: mpsc::Sender<Message>,
     surface: NativeSurface,
     /// Width and height of the last picture, in the high and low half.
@@ -102,23 +111,7 @@ fn init() -> State {
             notice = format!("This computer's key cannot be used, so Bloodshare is off: {e}")
         })
         .ok();
-    State {
-        own,
-        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Unnamed computer".into()),
-        address: Err("Starting".into()),
-        server: None,
-        server_line: TextEdit::default(),
-        events: mpsc::channel(),
-        wake: None,
-        host: None,
-        request: None,
-        guest: None,
-        target: TextEdit::default(),
-        looking: None,
-        attempts: 0,
-        changed: None,
-        notice,
-    }
+    State::new(own, notice)
 }
 
 /// The address that this computer has on its network. Nothing is sent: connecting a UDP socket
@@ -135,10 +128,19 @@ fn setup(s: &mut State, wake: Waker) {
         s.address = Err("Off".into());
         return;
     };
+    s.access = own.store.access().unwrap_or_else(|e| {
+        s.page.unreadable = true;
+        s.notice = format!(
+            "The access settings cannot be read, so nobody can connect to this computer: {e}. \
+             To start anew, close Bloodshare and delete {}.",
+            own.store.access_file().display()
+        );
+        Access::closed()
+    });
     match TcpListener::bind(("0.0.0.0", PORT)) {
         Ok(listener) => {
             let send = s.events.0.clone();
-            let host = Host::new(own.me.clone(), move |e| {
+            let host = Host::new(own.me.clone(), s.access.clone(), move |e| {
                 send.send(Event::Host(e)).ok();
                 wake();
             });
@@ -164,6 +166,28 @@ fn address(typed: &str) -> Option<SocketAddr> {
 }
 
 impl State {
+    fn new(own: Option<Own>, notice: String) -> Self {
+        Self {
+            own,
+            name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Unnamed computer".into()),
+            address: Err("Starting".into()),
+            server: None,
+            access: Access::default(),
+            page: access::Page::default(),
+            server_line: TextEdit::default(),
+            events: mpsc::channel(),
+            wake: None,
+            host: None,
+            request: None,
+            guest: None,
+            target: TextEdit::default(),
+            looking: None,
+            attempts: 0,
+            changed: None,
+            notice,
+        }
+    }
+
     fn connect(&mut self) {
         let typed = &self.target.text;
         let target = match (address(typed), DeviceId::parse(typed), &self.server) {
@@ -279,6 +303,10 @@ impl State {
             key: None,
             open: None,
             asking: false,
+            password_opens: None,
+            password: SecretInput::default(),
+            code: TextEdit::default(),
+            answer: String::new(),
             out: viewer.sender().expect("a new viewer takes messages"),
             surface,
             size,
@@ -346,6 +374,11 @@ impl State {
         };
         match event {
             ViewerEvent::Asking => l.asking = true,
+            ViewerEvent::PasswordOpens { code } => l.password_opens = Some(code),
+            ViewerEvent::Wrong { wait_s: 0 } => l.answer = "That did not open it.".into(),
+            ViewerEvent::Wrong { wait_s } => {
+                l.answer = format!("That did not open it. The next try counts in {wait_s} s.");
+            }
             ViewerEvent::Opened(permissions) => {
                 l.open = Some(permissions);
                 let (computer, key, out) = (file_name(&l.target), l.key, l.out.clone());
@@ -377,6 +410,19 @@ impl State {
             ViewerEvent::Failed(why) => self.stop(&why),
             ViewerEvent::Picture(_) => {}
         }
+    }
+
+    /// Sends the password that was typed for the other computer.
+    fn unlock(&mut self) {
+        let Some(l) = &mut self.looking else { return };
+        let password = l.password.take_secret().expose_secret(str::to_owned);
+        if password.is_empty() {
+            return;
+        }
+        let code = std::mem::take(&mut l.code).text.clone();
+        l.answer = "Trying the password.".into();
+        let password = Secret(password);
+        l.out.send(Message::Unlock { password, code }).ok();
     }
 
     fn stop(&mut self, notice: &str) {

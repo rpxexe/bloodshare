@@ -1,4 +1,4 @@
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snow::{Builder, StatelessTransportState};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -17,7 +17,7 @@ pub enum Purpose {
 impl Purpose {
     fn prologue(self) -> &'static [u8] {
         match self {
-            Self::Session => b"bloodshare/1",
+            Self::Session => b"bloodshare/2",
             Self::Server => b"bloodshare-server/1",
         }
     }
@@ -67,7 +67,7 @@ impl From<snow::Error> for Error {
 
 /// The public key of a computer. It is what identifies it: callers compare it with the one they
 /// saw before, and show it to a person when it is new or has changed.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerKey(pub [u8; 32]);
 
 impl fmt::Display for PeerKey {

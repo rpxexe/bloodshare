@@ -23,6 +23,15 @@ pub enum Target {
 pub enum ViewerEvent {
     /// Connected. A person at the other computer now decides.
     Asking,
+    /// The unattended password opens too, with a code from the authenticator app when `code`.
+    /// Answer with [`Message::Unlock`].
+    PasswordOpens {
+        code: bool,
+    },
+    /// The password or the code was wrong, or it was too early. Seconds until the next try.
+    Wrong {
+        wait_s: u32,
+    },
     Opened(Permissions),
     Refused,
     Picture(Picture),
@@ -64,7 +73,8 @@ impl Viewer {
         }
     }
 
-    /// Mouse and keyboard, for the other computer. Lost when the session is not open.
+    /// Mouse and keyboard once the session is open, and before that only [`Message::Unlock`]: the
+    /// other computer ends the connection for anything else.
     pub fn send(&self, message: Message) {
         if let Some(m) = &self.messages {
             m.send(message).ok();
@@ -119,23 +129,28 @@ fn look(
         .map_err(words)?;
     events(ViewerEvent::Asking);
 
-    let mut limited = Until(&stream, Instant::now() + ANSWER);
-    match receiver.receive(&mut limited).map_err(words)? {
-        Message::Accepted { permissions } => events(ViewerEvent::Opened(permissions)),
-        Message::Refused => {
-            events(ViewerEvent::Refused);
-            return Ok(());
-        }
-        _ => return Err(Error::Malformed.to_string()),
-    }
     stream.set_write_timeout(Some(PATIENCE)).map_err(io)?;
-    stream.set_read_timeout(Some(PATIENCE)).map_err(io)?;
     let to = stream.clone();
+    std::thread::spawn(move || write(&to, sender, &messages));
+    let _close = Close(&stream);
+    let mut limited = Until(&stream, Instant::now() + ANSWER);
+    let permissions = loop {
+        match receiver.receive(&mut limited).map_err(words)? {
+            Message::Accepted { permissions } => break permissions,
+            Message::Refused => {
+                events(ViewerEvent::Refused);
+                return Ok(());
+            }
+            Message::PasswordOpens { code } => events(ViewerEvent::PasswordOpens { code }),
+            Message::Wrong { wait_s } => events(ViewerEvent::Wrong { wait_s }),
+            _ => return Err(Error::Malformed.to_string()),
+        }
+    };
+    stream.set_read_timeout(Some(PATIENCE)).map_err(io)?;
     if !place.release() {
         return Ok(());
     }
-    std::thread::spawn(move || write(&to, sender, &messages));
-    let _close = Close(&stream);
+    events(ViewerEvent::Opened(permissions));
 
     let mut decoder = Decoder::new().map_err(|e| e.to_string())?;
     loop {

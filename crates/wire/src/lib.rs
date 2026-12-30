@@ -9,6 +9,6 @@ mod until;
 pub use channel::{
     Error, Identity, MAX_MESSAGE, Opened, PeerKey, Purpose, Receiver, Sender, accept, connect,
 };
-pub use message::{Button, Message, Permissions};
+pub use message::{Button, Message, Permissions, Secret};
 pub use server::{DeviceId, FromServer, SERVER_PORT, ServerAddress, Ticket, ToServer};
 pub use until::{PATIENCE, Until};
