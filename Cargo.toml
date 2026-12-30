@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Rune is pre-release, so it is pinned.
+[workspace.dependencies.rune]
+version = "=0.0.1"
+git = "https://github.com/anomalyco/rune"
+rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
+default-features = false
+features = [
+    "accessibility",
+    "autohint",
+    "cpu-boot",
+    "desktop-shell",
+    "json",
+    "layer-effects",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "uber-shaders",
+    "virtual-list",
+    "wgsl-compiler",
+    "windows-media",
+]
+
+[workspace.lints.rust]
+unsafe_code = "deny"

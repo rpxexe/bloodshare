@@ -1,0 +1,68 @@
+# Bloodshare
+
+A native remote-desktop app. Original name, look, code and wire protocol. AnyDesk's public
+documentation is the checklist for features only; nothing is taken from its program, and the two
+do not interoperate.
+
+## Parts
+
+| Part | Written in | Job |
+|---|---|---|
+| `core/` | Blood | Rules and state: sessions, permissions, address book, settings. No network access. |
+| `crates/app/` | Rust, Rune | Windows, pages, session view |
+| `crates/theme/` | Rust, Rune | Bloodshare's own colours, type, ornaments and controls |
+| `crates/host/` | Rust | Screen capture, video codec, input, clipboard, audio, files, printing, service |
+| `crates/session/` | Rust | One session: the side that is seen, the side that looks, and the link to the rules in `core/` |
+| `crates/wire/` | Rust | Protocol types, encryption, direct and relayed connections |
+| `crates/server/` | Rust | ID registry, rendezvous and relay, hosted by the owner |
+
+## Rules that do not bend
+
+- Traffic is encrypted end to end. The relay carries bytes it cannot read.
+- Each device has a key pair. An ID is bound to its key, and a changed key is shown as a warning.
+- Nobody gets in without an accepted request or the unattended password. That is off by default,
+  stored only as a salted slow hash, and limited in how often it may be tried.
+- The person at the controlled computer always sees that a session is open and can end it.
+- Every permission is checked on the controlled computer, never only in the viewer.
+- Everything that arrives from the network has a size limit and is validated.
+
+## Order of work
+
+1. Toolchain, and a measured test: live 1080p frames in a Rune window.
+   Done 2026-12-30 on an i5-6300U with HD Graphics 520 and a 1366x768 screen, in a 960x540 window:
+   1080p frames sent at 60/s, 52/s drawn, half of them within 27 ms and 95% within 42 ms. Live
+   capture of the 1366x768 screen: 42/s drawn. No encoding or network in either.
+   Repeat with `cargo run --release --example video_probe -- synthetic` or `-- capture`.
+2. LAN session: capture, video, mouse, keyboard, accept prompt, encryption.
+   Built 2026-12-30. Two copies on one computer were run against each other, looking only.
+   Still to do: a session between two computers, and real mouse and keyboard control in it.
+   Time for one 1366x768 picture on the i5-6300U, half of them within: capture 4 ms, encode 5 ms,
+   encrypt and decrypt 0.1 ms, decode 7 ms (`cargo run --release -p bloodshare-host --example pipeline`).
+3. Server: IDs, rendezvous, direct connection, relay fallback.
+   Built 2026-12-30; `docs/SERVER.md` says how to host it. Two computers in one network connect
+   directly, all others through the server. Tried on one computer only; the server's code is
+   checked for Linux but has not run there.
+   Still to do: a direct way between different networks (UDP hole punching), which would save the
+   server's traffic.
+4. Access: unattended password, two-factor, permission profiles, access list.
+5. Session tools: clipboard, file manager, chat, several monitors, quality settings, audio.
+6. More tools: recording, whiteboard, screenshot, system information, TCP tunnels, switch sides,
+   Ctrl+Alt+Del, lock, restart and reconnect, elevation, privacy screen, remote printing,
+   wake on LAN.
+7. Around it: address book, recent sessions, LAN discovery, aliases, command line, service,
+   installer, updates.
+8. Other systems: Linux and macOS, then Android and iOS.
+
+## Look
+
+Mood: a dark gothic hall lit by one red light. All of it is drawn for Bloodshare.
+
+- Ground: warm charcoal, `#0E0B0D`. Panels `#171215`. Sunk fields `#080607`.
+- Ink: `#EFE6DF`, second line `#B3A5A0`.
+- Red, only for what is live or the one main action: `#A3122A`, bright `#DB2C45`.
+- Metal: cool pewter, `#3A3C42` to `#C3C7CE`.
+- Main shape: the pointed arch. The session card is a doorway that opens when a guest is let in.
+- Mark: two arches that share one drop.
+- Type: Grenze Gotisch for the name and page titles, Alegreya Sans for everything that is read.
+  Both are under the SIL Open Font License.
+- Text meets WCAG AA. Motion stops when the system asks for less of it.

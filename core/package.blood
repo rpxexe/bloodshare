@@ -1,0 +1,8 @@
+Package {
+    name: "bloodshare_core"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    // The rules never touch the network: the host program does that.
+    caps: [.Fs, .Stdio, .Env, .Clock]
+    ffi: Ffi { symbols: ["bloodshare_*"] }
+}

@@ -1,0 +1,34 @@
+namespace bloodshare_core.access
+
+test "nothing is allowed before somebody accepts" {
+    let s = Session.ask(0)
+    assert !s.allows(.View)
+    assert !s.allows(.Type)
+}
+
+test "an accepted guest may do only what was granted" {
+    let s = Session.ask(0)
+    assert s.accept(Permissions { input: true }, 10)
+    assert s.allows(.View)
+    assert s.allows(.Point)
+    assert !s.allows(.TakeFile)
+    assert !s.allows(.WriteClipboard)
+}
+
+test "a request that waited too long cannot be accepted" {
+    let s = Session.ask(1000)
+    assert !s.accept(Permissions { input: true }, 61000)
+    assert s.phase == Phase.Refused
+    assert !s.allows(.View)
+}
+
+test "a refused or ended session stays closed" {
+    let refused = Session.ask(0)
+    refused.refuse()
+    assert !refused.accept(Permissions {}, 1)
+    let ended = Session.ask(0)
+    assert ended.accept(Permissions {}, 1)
+    ended.end()
+    assert !ended.allows(.View)
+    assert !ended.accept(Permissions {}, 2)
+}
