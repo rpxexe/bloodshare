@@ -1,7 +1,8 @@
 //! What can be done in an open session, on either side: permissions, chat, files, displays,
 //! quality and sound.
 
-use crate::view::{BODY, HEAD, bar, button, card, field, ink, line, panel, red, soft, sunk};
+use crate::theme::{BODY, HEAD};
+use crate::view::{bar, button, card, field, ink, line, panel, red, soft, sunk};
 use crate::{Looking, PORT, State};
 use bloodshare_session::{Target, Transfer, TransferState, Tunnel, Who};
 use bloodshare_wire::{DeviceId, Entry, Message, PeerKey, Permissions, Quality};
@@ -960,7 +961,7 @@ fn entry(e: &Entry, more: bool, chosen: bool) -> El {
         .center()
         .radius(4.0)
         .fill(if chosen { red() } else { sunk() })
-        .child(text("More").font(BODY).color(soft()))
+        .child(text("More").font(BODY).color(ink()))
         .on_press(on(move |l| {
             let same = l.folder.chosen.as_ref() == Some(&name);
             l.folder.choose((!same).then(|| name.clone()));

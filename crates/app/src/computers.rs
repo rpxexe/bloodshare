@@ -2,7 +2,8 @@
 //! this network now.
 
 use crate::store::Contact;
-use crate::view::{BODY, HEAD, button, card, field, ink, line, red, sunk};
+use crate::theme::{BODY, HEAD, seal};
+use crate::view::{button, card, field, ink, line, red, sunk};
 use crate::{Event, PORT, State, address};
 use bloodshare_session::{Nearby, Target, Who, look_around};
 use bloodshare_wire::{Alias, DeviceId};
@@ -171,32 +172,33 @@ fn contact(s: &State, c: &Contact) -> El {
     }
     let (go, name, gone) = (c.computer.clone(), c.clone(), c.computer.clone());
     let title_of = title.clone();
-    all.child(
-        text(title.clone())
-            .font(BODY)
-            .color(ink())
-            .max_lines(1)
-            .w(0.0)
-            .grow(1.0),
-    )
-    .child(line(about).w(0.0).grow(1.0))
-    .child(
-        button("go", "Connect", sunk(), move |s| s.go_to(&go))
-            .label(format!("Connect to {title_of}")),
-    )
-    .child(
-        button("name-it", "Rename", sunk(), move |s| {
-            let edit = TextEdit::new(name.name.clone());
-            s.computers.naming = Some((name.computer.clone(), edit));
-        })
-        .label(format!("Rename {title_of}")),
-    )
-    .child(
-        button("forget", "Remove", sunk(), move |s| {
-            s.change_computers(|list| list.retain(|c| c.computer != gone));
-        })
-        .label(format!("Remove {title_of}")),
-    )
+    all.child(seal())
+        .child(
+            text(title.clone())
+                .font(BODY)
+                .color(ink())
+                .max_lines(1)
+                .w(0.0)
+                .grow(1.0),
+        )
+        .child(line(about).w(0.0).grow(1.0))
+        .child(
+            button("go", "Connect", sunk(), move |s| s.go_to(&go))
+                .label(format!("Connect to {title_of}")),
+        )
+        .child(
+            button("name-it", "Rename", sunk(), move |s| {
+                let edit = TextEdit::new(name.name.clone());
+                s.computers.naming = Some((name.computer.clone(), edit));
+            })
+            .label(format!("Rename {title_of}")),
+        )
+        .child(
+            button("forget", "Remove", sunk(), move |s| {
+                s.change_computers(|list| list.retain(|c| c.computer != gone));
+            })
+            .label(format!("Remove {title_of}")),
+        )
 }
 
 pub(crate) fn computers(s: &State) -> El {

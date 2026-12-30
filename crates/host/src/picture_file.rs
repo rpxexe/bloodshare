@@ -51,6 +51,29 @@ pub fn save_png(picture: &Picture, path: &Path) -> Result<()> {
     }
 }
 
+/// Reads a PNG: its width, its height, and red, green, blue and alpha of each pixel.
+pub fn load_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    // SAFETY: plain calls on live objects; `png` outlives the stream, and `rgba` has the size asked.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(png)?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let picture = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &decoder.GetFrame(0)?)?;
+        let (mut width, mut height) = (0, 0);
+        picture.GetSize(&mut width, &mut height)?;
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        picture.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
+        Ok((width, height, rgba))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +94,9 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(file.starts_with(b"\x89PNG"));
         assert_eq!(file[16..24], [0, 0, 0, 4, 0, 0, 0, 2]);
+        let (width, height, rgba) = load_png(&file).unwrap();
+        assert_eq!((width, height, rgba[3]), (4, 2, 255));
+        assert!(rgba[0].abs_diff(30) < 6 && rgba[2].abs_diff(250) < 6);
+        assert!(load_png(b"no picture").is_err());
     }
 }

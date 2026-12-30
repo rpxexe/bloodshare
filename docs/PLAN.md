@@ -9,8 +9,7 @@ do not interoperate.
 | Part | Written in | Job |
 |---|---|---|
 | `core/` | Blood | Rules and state: sessions, permissions, address book, settings. No network access. |
-| `crates/app/` | Rust, Rune | Windows, pages, session view |
-| `crates/theme/` | Rust, Rune | Bloodshare's own colours, type, ornaments and controls. Not built yet: the basic colours are in `crates/app/src/view.rs` |
+| `crates/app/` | Rust, Rune | Windows, pages, session view, and the look: `src/theme.rs`, `art/`, `fonts/` |
 | `crates/host/` | Rust | Screen capture, video codec, input, clipboard, audio, files, printing, service |
 | `crates/session/` | Rust | One session: the side that is seen, the side that looks, and the link to the rules in `core/` |
 | `crates/wire/` | Rust | Protocol types, encryption, direct and relayed connections |
@@ -106,14 +105,18 @@ do not interoperate.
 
 ## Look
 
-Mood: a dark gothic hall lit by one red light. All of it is drawn for Bloodshare.
+Built 2026-12-30. Mood and layout follow BloodLust, at the owner's wish: a bronze beam as the title
+bar, a menu at the side, one large round piece at the top, framed panes on dark stone. BloodLust is
+under GPL-3.0, so none of its pictures, scripts or code is used. `crates/app/art/make.py` makes all
+pictures.
 
-- Ground: warm charcoal, `#0E0B0D`. Panels `#171215`. Sunk fields `#080607`.
+- Ground: dark stone with cracks. Panes `#171215`. Sunk fields `#080607`.
 - Ink: `#EFE6DF`, second line `#B3A5A0`.
-- Red, only for what is live or the one main action: `#A3122A`, bright `#DB2C45`.
-- Metal: cool pewter, `#3A3C42` to `#C3C7CE`.
-- Main shape: the pointed arch. The session card is a doorway that opens when a guest is let in.
-- Mark: two arches that share one drop.
-- Type: Grenze Gotisch for the name and page titles, Alegreya Sans for everything that is read.
-  Both are under the SIL Open Font License.
+- Red, only for what is live or the one main action: `#A3122A`, and red glass on buttons.
+- Metal: worn bronze, `#5E432A` to `#DDBB84`.
+- Main piece: a round mirror for this computer. It is dark, stirs when somebody asks to come in,
+  and is lit while somebody is in.
+- Own motifs: the pointed arch, the drop, the thorn. Mark: two arches that share one drop.
+- Type: Grenze Gotisch for the name, Alegreya for headings, Alegreya Sans for everything else. All
+  are under the SIL Open Font License.
 - Text meets WCAG AA. Motion stops when the system asks for less of it.

@@ -31,7 +31,7 @@ pub use person::{
     RECYCLE, Started, act_as_person, attach_console, attention, is_at_screen, is_other_account,
     is_signed_in, recycle_for_person, start_as_admin, start_for_person, tell, wait_for_end_of,
 };
-pub use picture_file::save_png;
+pub use picture_file::{load_png, save_png};
 pub use pipe::{Pipe, PipeListener, is_admin};
 pub use record::Recorder;
 pub use secret::{protect, protect_for_computer, unprotect};

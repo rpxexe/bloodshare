@@ -6,6 +6,7 @@ mod command;
 mod computers;
 mod install;
 mod store;
+mod theme;
 mod tools;
 mod view;
 
@@ -65,6 +66,15 @@ struct Returning {
     target: Target,
     key: Option<PeerKey>,
     until: Instant,
+}
+
+/// The pages of the window.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Place {
+    #[default]
+    Gate,
+    Wards,
+    Keep,
 }
 
 struct State {
@@ -287,7 +297,10 @@ fn setup(s: &mut State, wake: Waker) {
     if let Some(command::Command::Window { target, settings }) =
         command::parse(std::env::args_os().skip(1))
     {
-        (s.first, s.page.open) = (target, settings);
+        s.first = target;
+        if settings {
+            s.page.place = Place::Wards;
+        }
     }
     if is_running() {
         let send = s.events.0.clone();
@@ -1031,10 +1044,16 @@ fn main() {
         Some(command::Command::Window { .. }) => {}
         other => std::process::exit(command::run(other)),
     }
-    rune::run(AppSpec {
-        min_size: Some((640.0, 420.0)),
+    rune::set_app_icon_resource(1);
+    let spec = AppSpec {
+        min_size: Some((680.0, 440.0)),
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Bloodshare", (960.0, 600.0), init, view::view)
-    });
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        ..AppSpec::new("Bloodshare", (1040.0, 680.0), init, view::view)
+    };
+    rune::App::new(spec)
+        .titlebar(rune::Titlebar::new(theme::BEAM))
+        .run();
 }
