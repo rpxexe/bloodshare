@@ -1,0 +1,5 @@
+[toolchain]
+# The Windows host is named because rustup's default here is the GNU one, which has no linker.
+channel = "1.100.0-x86_64-pc-windows-msvc"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

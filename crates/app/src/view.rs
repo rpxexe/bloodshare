@@ -1,0 +1,463 @@
+//! What the window shows. The colours are those of `docs/PLAN.md`; ornaments come with the theme.
+
+use crate::{Looking, State, label};
+use bloodshare_wire::{Button, Message, Permissions};
+use rune::{
+    Color, Cx, Drag, El, Phase, PointerButton, SurfaceFit, TextStyle, WheelEvent, col, el, row,
+    text, text_input,
+};
+use std::sync::atomic::Ordering;
+
+const TITLE: TextStyle = TextStyle::new(30.0, 600.0);
+const HEAD: TextStyle = TextStyle::new(18.0, 600.0);
+const BODY: TextStyle = TextStyle::new(15.0, 400.0);
+
+fn ground() -> Color {
+    Color::srgb(0x0E0B0D)
+}
+fn panel() -> Color {
+    Color::srgb(0x171215)
+}
+fn sunk() -> Color {
+    Color::srgb(0x080607)
+}
+fn ink() -> Color {
+    Color::srgb(0xEFE6DF)
+}
+fn soft() -> Color {
+    Color::srgb(0xB3A5A0)
+}
+fn red() -> Color {
+    Color::srgb(0xA3122A)
+}
+fn metal() -> Color {
+    Color::srgb(0x3A3C42)
+}
+
+pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
+    let page = match &s.looking {
+        Some(l) if l.open.is_some() => session(l),
+        _ => home(s),
+    };
+    let mut all = col().w_full().h_full().fill(ground());
+    if let Some((name, key)) = &s.guest {
+        all = all.child(
+            bar(red())
+                .child(
+                    text(format!("{name} is connected to this computer. Key {key}"))
+                        .font(BODY)
+                        .color(ink())
+                        .grow(1.0),
+                )
+                .child(button("end-guest", "End session", sunk(), |s| {
+                    if let Some(h) = &s.host {
+                        h.end_session();
+                    }
+                })),
+        );
+    }
+    all.child(page)
+}
+
+fn bar(fill: Color) -> El {
+    row()
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .fill(fill)
+}
+
+fn button(key: &'static str, label: &'static str, fill: Color, act: fn(&mut State)) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(40.0)
+        .px(16.0)
+        .center()
+        .radius(4.0)
+        .fill(fill)
+        .border(1.0, metal())
+        .child(text(label).font(BODY).color(ink()))
+        .on_press(act)
+}
+
+fn home(s: &State) -> El {
+    let mut page = col().w_full().grow(1.0).padding(32.0).gap(20.0);
+    page = page.child(text("Bloodshare").font(TITLE).color(ink()));
+    if let Some(r) = &s.request {
+        page = page.child(
+            card()
+                .key("request")
+                .border(1.0, red())
+                .child(
+                    text(format!("{} wants to connect", r.name))
+                        .font(HEAD)
+                        .color(ink()),
+                )
+                .child(line(format!(
+                    "{}. Anyone can use any name, so compare the key:",
+                    match r.address {
+                        Some(a) => format!("From {}", a.ip()),
+                        None => "Through the server".into(),
+                    }
+                )))
+                .child(line(r.key.to_string()))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .child(button("refuse", "Refuse", sunk(), |s| s.answer(None)))
+                        .child(button("look", "Let them look", sunk(), |s| {
+                            s.answer(Some(Permissions { input: false }));
+                        }))
+                        .child(button("control", "Let them control", red(), |s| {
+                            s.answer(Some(Permissions { input: true }));
+                        })),
+                ),
+        );
+    }
+    if let Some((target, key)) = &s.changed {
+        page = page.child(
+            card()
+                .key("changed")
+                .border(1.0, red())
+                .child(text(format!("{} has a different key than before", label(target))).font(HEAD).color(ink()))
+                .child(line("It may be another computer, or Bloodshare was set up anew there, or someone sits in between. Ask the person there to read out their key. Go on only if it is this one:".into()))
+                .child(line(key.to_string()))
+                .child(
+                    row()
+                        .gap(12.0)
+                        .child(button("cancel", "Cancel", sunk(), |s| s.changed = None))
+                        .child(button("trust", "Trust the new key", sunk(), State::trust_changed)),
+                ),
+        );
+    }
+    if !s.notice.is_empty() {
+        page = page.child(
+            text(s.notice.clone())
+                .key("notice")
+                .font(BODY)
+                .color(ink())
+                .w_full()
+                .wrap(),
+        );
+    }
+    let mut own = card()
+        .w(0.0)
+        .grow(1.0)
+        .child(text("This computer").font(HEAD).color(ink()));
+    let big = |words: String| text(words).font(TITLE).color(ink());
+    let id = s.server.as_ref().and_then(|s| s.id.as_ref().ok());
+    own = match (id, &s.address) {
+        (Some(id), Ok(a)) => own
+            .child(big(id.to_string()))
+            .child(line(format!("In this network also {a}"))),
+        (Some(id), Err(_)) => own.child(big(id.to_string())),
+        (None, Ok(a)) => own.child(big(a.to_string())),
+        (None, Err(why)) => own.child(line(why.clone())),
+    };
+    if let Some(o) = &s.own {
+        own = own.child(line(format!("Key {}", o.me.public())));
+    }
+    page = page.child(row().w_full().gap(20.0).child(own).child(other(s)));
+    // A question comes first, and the window may have no room for both.
+    if s.own.is_some() && s.request.is_none() && s.changed.is_none() {
+        page = page.child(server(s));
+    }
+    page
+}
+
+fn server(s: &State) -> El {
+    let card = card()
+        .w_full()
+        .child(text("Server").font(HEAD).color(ink()));
+    let Some(server) = &s.server else {
+        return card
+            .child(line(
+                "With a server, others reach this computer by an ID from anywhere. \
+                 Paste the line that your server printed."
+                    .into(),
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        field(&s.server_line, "Server line", "name:47821#key")
+                            .key("server")
+                            .w(0.0)
+                            .grow(1.0)
+                            .on_edit(|s: &mut State| &mut s.server_line)
+                            .on_submit(|s: &mut State, _| s.save_server()),
+                    )
+                    .child(button("save-server", "Save", sunk(), State::save_server)),
+            );
+    };
+    let state = match &server.id {
+        _ if s.host.is_none() => "Used to call others. This computer cannot be called.",
+        Ok(_) => "Connected.",
+        Err(why) => why,
+    };
+    card.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                line(format!("{}. {state}", server.address.host))
+                    .w(0.0)
+                    .grow(1.0),
+            )
+            .child(button("no-server", "Remove", sunk(), |s| {
+                s.server_line = rune::TextEdit::default();
+                s.save_server();
+            })),
+    )
+}
+
+fn field(edit: &rune::TextEdit, label: &'static str, hint: &'static str) -> El {
+    text_input(edit, BODY)
+        .label(label)
+        .placeholder(hint, soft())
+        .color(ink())
+        .single_line()
+        .h(44.0)
+        .padding(12.0)
+        .radius(4.0)
+        .fill(sunk())
+        .border(1.0, metal())
+}
+
+fn card() -> El {
+    col()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(6.0)
+        .fill(panel())
+        .border(1.0, metal())
+}
+
+fn line(words: String) -> El {
+    text(words).font(BODY).color(soft()).w_full().wrap()
+}
+
+fn other(s: &State) -> El {
+    let other = card()
+        .w(0.0)
+        .grow(1.0)
+        .child(text("Another computer").font(HEAD).color(ink()));
+    if let Some(l) = &s.looking {
+        let mut other = other.child(line(if l.asking {
+            format!("Waiting for someone at {} to answer.", label(&l.target))
+        } else {
+            format!("Connecting to {}.", label(&l.target))
+        }));
+        if let Some(k) = l.key {
+            other = other.child(line(format!("Its key is {k}")));
+        }
+        return other.child(button("stop", "Cancel", sunk(), |s| s.looking = None));
+    }
+    let hint = "ID, or address such as 192.168.1.20";
+    let field = field(&s.target, "ID or address of the other computer", hint)
+        .key("target")
+        .w_full()
+        .on_edit(|s: &mut State| &mut s.target)
+        .on_submit(|s: &mut State, _| s.connect());
+    other
+        .child(field)
+        .child(row().child(button("connect", "Connect", red(), State::connect)))
+}
+
+fn session(l: &Looking) -> El {
+    let input = l.open.is_some_and(|p| p.input);
+    let what = if input { "Controlling" } else { "Looking at" };
+    let mut screen = el()
+        .key("screen")
+        .label("Screen of the other computer")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .fill(sunk())
+        .native_surface(&l.surface, SurfaceFit::Fit);
+    if input {
+        screen = screen
+            .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+            .on_pointer_move_local(|s: &mut State, p, tx| {
+                s.point(p.x, p.y, p.w, p.h);
+                tx.live_only();
+            })
+            .on_drag(|s: &mut State, d: &mut Drag, tx| {
+                s.point(d.x, d.y, d.w, d.h);
+                let button = match tx.button() {
+                    PointerButton::Primary => Button::Left,
+                    PointerButton::Secondary => Button::Right,
+                    PointerButton::Middle => Button::Middle,
+                    _ => return,
+                };
+                if d.phase != Phase::Move {
+                    let down = d.phase == Phase::Down;
+                    s.tell(Message::PointerButton { button, down });
+                }
+                tx.live_only();
+            })
+            .on_wheel(|s: &mut State, e: WheelEvent, tx| {
+                // Windows counts 120 to a notch. A touchpad gives points; about 100 make a notch.
+                let turn = |ticks: Option<f32>, points: f32| {
+                    (ticks.unwrap_or(points / 100.0) * 120.0).round() as i16
+                };
+                let dy = turn(e.ticks, e.dy);
+                let dx = turn(e.ticks_x, e.dx).saturating_neg();
+                s.tell(Message::Wheel { dx, dy });
+                tx.live_only();
+                true
+            });
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(
+            bar(panel())
+                .child(
+                    text(format!("{what} {}", label(&l.target)))
+                        .font(BODY)
+                        .color(ink())
+                        .grow(1.0),
+                )
+                .child(button("leave", "End session", red(), |s| s.looking = None)),
+        )
+        .child(screen)
+}
+
+impl State {
+    fn tell(&self, message: Message) {
+        if let Some(l) = &self.looking {
+            l.out.send(message).ok();
+        }
+    }
+
+    fn point(&self, x: f32, y: f32, w: f32, h: f32) {
+        let Some(l) = &self.looking else { return };
+        let size = l.size.load(Ordering::Relaxed);
+        if let Some((x, y)) = place(x, y, w, h, (size >> 32) as f32, size as u32 as f32) {
+            self.tell(Message::PointerTo { x, y });
+        }
+    }
+}
+
+/// Where a point of the element lies on the picture that is fitted in its middle. Points on the
+/// bars beside the picture count as its edge.
+fn place(x: f32, y: f32, w: f32, h: f32, across: f32, down: f32) -> Option<(u16, u16)> {
+    let scale = (w / across).min(h / down);
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let on = |at: f32, room: f32, length: f32| {
+        let shown = length * scale;
+        (((at - (room - shown) / 2.0) / shown).clamp(0.0, 1.0) * 65535.0).round() as u16
+    };
+    Some((on(x, w, across), on(y, h, down)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bloodshare_session::Target;
+    use rune::{Env, NativeSurface, Runtime};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn points_are_measured_on_the_picture_and_not_on_the_bars() {
+        // 100x100 in 200x100: bars of 50 left and right.
+        assert_eq!(place(50.0, 0.0, 200.0, 100.0, 100.0, 100.0), Some((0, 0)));
+        assert_eq!(
+            place(100.0, 50.0, 200.0, 100.0, 100.0, 100.0),
+            Some((32768, 32768))
+        );
+        assert_eq!(
+            place(199.0, 100.0, 200.0, 100.0, 100.0, 100.0),
+            Some((65535, 65535))
+        );
+        assert_eq!(place(1.0, 1.0, 200.0, 100.0, 0.0, 0.0), None);
+    }
+
+    fn looking(input: bool) -> (Runtime<State>, mpsc::Receiver<Message>) {
+        let (out, heard) = mpsc::channel();
+        let state = State {
+            own: None,
+            name: String::new(),
+            address: Err(String::new()),
+            server: None,
+            server_line: rune::TextEdit::default(),
+            events: mpsc::channel(),
+            wake: None,
+            host: None,
+            request: None,
+            guest: None,
+            target: rune::TextEdit::default(),
+            looking: Some(Looking {
+                attempt: 1,
+                target: Target::Address("10.0.0.1:1".parse().unwrap()),
+                key: None,
+                open: Some(Permissions { input }),
+                asking: true,
+                out,
+                surface: NativeSurface::new(),
+                size: Arc::new(AtomicU64::new(1920 << 32 | 1080)),
+                _keys: None,
+                _viewer: None,
+            }),
+            attempts: 1,
+            changed: None,
+            notice: String::new(),
+        };
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (960.0, 600.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        (rt, heard)
+    }
+
+    #[test]
+    fn every_button_goes_down_and_up_once_without_the_mouse_moving() {
+        for (button, sent) in [
+            (PointerButton::Primary, Button::Left),
+            (PointerButton::Secondary, Button::Right),
+            (PointerButton::Middle, Button::Middle),
+        ] {
+            let (mut rt, heard) = looking(true);
+            rt.button_down(480.0, 300.0, button);
+            rt.frame(0.1);
+            rt.button_up(480.0, 300.0, button);
+            rt.frame(0.1);
+            let presses: Vec<_> = heard
+                .try_iter()
+                .filter(|m| !matches!(m, Message::PointerTo { .. }))
+                .collect();
+            let press = |down| Message::PointerButton { button: sent, down };
+            assert_eq!(presses, [press(true), press(false)], "{button:?}");
+        }
+    }
+
+    #[test]
+    fn someone_who_may_only_look_sends_nothing() {
+        let (mut rt, heard) = looking(false);
+        rt.pointer_move(480.0, 300.0);
+        rt.button_down(480.0, 300.0, PointerButton::Primary);
+        rt.button_up(480.0, 300.0, PointerButton::Primary);
+        rt.wheel(480.0, 300.0, 30.0);
+        rt.frame(0.1);
+        assert_eq!(heard.try_iter().count(), 0);
+    }
+}

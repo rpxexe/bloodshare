@@ -1,0 +1,74 @@
+/// Who gets in, and what a guest may do. The controlled computer asks this for every action.
+namespace bloodshare_core.access
+
+@derive(Copy, Eq, Show)
+pub enum Action { View, Point, Type, ReadClipboard, WriteClipboard, Hear, SendFile, TakeFile, Record, Tunnel, Restart, Privacy }
+
+@derive(Copy, Eq, Show)
+pub struct Permissions {
+    view: bool = true
+    input: bool = false
+    clipboard: bool = false
+    audio: bool = false
+    files: bool = false
+    record: bool = false
+    tunnel: bool = false
+    restart: bool = false
+    privacy: bool = false
+}
+
+pub fn Permissions.allows(own: Permissions, action: Action) -> bool {
+    match action {
+        .View => own.view,
+        .Point | .Type => own.input,
+        .ReadClipboard | .WriteClipboard => own.clipboard,
+        .Hear => own.audio,
+        .SendFile | .TakeFile => own.files,
+        .Record => own.record,
+        .Tunnel => own.tunnel,
+        .Restart => own.restart,
+        .Privacy => own.privacy,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Asking { since_ms: u64 }, Open, Refused, Ended }
+
+/// A request nobody answers is refused after this long.
+pub fn answer_time_ms() -> u64 { 60000 }
+
+@derive(Copy, Eq, Show)
+pub struct Session { phase: Phase, permissions: Permissions }
+
+pub fn Session.ask(now_ms: u64) -> Session {
+    Session { phase: .Asking { since_ms: now_ms }, permissions: Permissions { view: false } }
+}
+
+/// Only a request that still waits can be accepted.
+pub fn Session.accept(mut own: Session, granted: Permissions, now_ms: u64) -> bool {
+    own.tick(now_ms)
+    if own.phase is .Asking(_) {
+        own.phase = .Open
+        own.permissions = granted
+        return true
+    }
+    false
+}
+
+pub fn Session.refuse(mut own: Session) {
+    if own.phase is .Asking(_) { own.phase = .Refused }
+}
+
+pub fn Session.end(mut own: Session) {
+    if own.phase == Phase.Open { own.phase = .Ended }
+}
+
+pub fn Session.tick(mut own: Session, now_ms: u64) {
+    if own.phase is .Asking(since) {
+        if now_ms >= since && now_ms - since >= answer_time_ms() { own.phase = .Refused }
+    }
+}
+
+pub fn Session.allows(own: Session, action: Action) -> bool {
+    own.phase == Phase.Open && own.permissions.allows(action)
+}
