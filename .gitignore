@@ -1,0 +1,4 @@
+target/
+.blood/
+*.pdb
+AnyDesk.exe
