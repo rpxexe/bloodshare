@@ -1,18 +1,17 @@
 //! The page on who may come in: unattended access, two-factor, and the list of computers.
 
-use crate::State;
+use crate::theme::{BODY, TITLE, heading};
 use crate::tools::{KINDS, toggles};
-use crate::view::{
-    BODY, HEAD, TITLE, button, card, field, ink, line, red, secret_field, sunk, urgent,
-};
+use crate::view::{button, card, field, ink, line, red, secret_field, sunk};
+use crate::{Place, State};
 use bloodshare_session::{Access, Listed, MIN_PASSWORD, TwoFactor, Unattended};
 use bloodshare_wire::Permissions;
-use rune::{El, SecretInput, TextEdit, col, row, text};
+use rune::{El, SecretInput, TextEdit, row, text};
 use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Page {
-    pub(crate) open: bool,
+    pub(crate) place: Place,
     /// The file is there and cannot be read. Nothing is changed then, to keep what is in it.
     pub(crate) unreadable: bool,
     password: SecretInput,
@@ -25,6 +24,18 @@ pub(crate) struct Page {
 }
 
 impl State {
+    pub(crate) fn go(&mut self, place: Place) {
+        if self.page.place != place {
+            // A half-typed password does not stay behind.
+            self.page = Page {
+                place,
+                unreadable: self.page.unreadable,
+                ..Page::default()
+            };
+            self.notice.clear();
+        }
+    }
+
     /// In force once it is saved, and not at all when it cannot be saved.
     pub(crate) fn change_access(&mut self, change: impl FnOnce(&mut Access)) -> bool {
         let Some(own) = &self.own else { return false };
@@ -110,32 +121,12 @@ impl State {
 }
 
 pub(crate) fn page(s: &State) -> El {
-    let page = col().w_full().padding(32.0).gap(20.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .child(
-                text("Who may come in")
-                    .font(TITLE)
-                    .color(ink())
-                    .w(0.0)
-                    .grow(1.0),
-            )
-            .child(button("back", "Back", sunk(), |s| {
-                // A half-typed password does not stay behind.
-                s.page = Page {
-                    unreadable: s.page.unreadable,
-                    ..Page::default()
-                };
-                s.notice.clear();
-            })),
-    );
-    let mut page = urgent(s, page);
+    let mut page = crate::view::page(s).child(text("Who may come in").font(TITLE).color(ink()));
     if !s.may_set() {
         return page.child(
             card()
                 .w_full()
-                .child(head(
+                .child(heading(
                     "These settings are for everyone who uses this computer",
                 ))
                 .child(line(
@@ -161,10 +152,6 @@ pub(crate) fn page(s: &State) -> El {
     page
 }
 
-fn head(words: &'static str) -> El {
-    text(words).font(HEAD).color(ink())
-}
-
 /// What a guest may do besides seeing the screen, in words.
 fn profile(p: Permissions) -> String {
     let names: Vec<_> = KINDS.iter().filter(|k| (k.2)(p)).map(|k| k.1).collect();
@@ -177,7 +164,7 @@ fn profile(p: Permissions) -> String {
 fn unattended(s: &State) -> El {
     let card = card()
         .w_full()
-        .child(head("Password for when nobody is here"));
+        .child(heading("Password for when nobody is here"));
     if let Some(u) = &s.access.unattended {
         return card
             .child(line(format!(
@@ -220,7 +207,7 @@ fn unattended(s: &State) -> El {
 }
 
 fn two_factor(s: &State, u: &Unattended) -> El {
-    let card = card().w_full().child(head("Code from your phone"));
+    let card = card().w_full().child(heading("Code from your phone"));
     if u.two_factor.is_some() {
         return card
             .child(line(
@@ -288,7 +275,7 @@ fn list(s: &State) -> El {
     let nobody = !s.access.list.iter().any(|l| !l.blocked);
     let mut card = card()
         .w_full()
-        .child(head("Computers on the list"))
+        .child(heading("Computers on the list"))
         .child(line(
             match (only, nobody) {
                 (true, true) => {
@@ -336,7 +323,7 @@ fn nearby(s: &State) -> El {
     };
     card()
         .w_full()
-        .child(head("In this network"))
+        .child(heading("In this network"))
         .child(line(words.into()))
         .child(row().child(button("hidden", turn, sunk(), |s| {
             s.change_access(|a| a.hidden = !a.hidden);
@@ -378,9 +365,10 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use std::sync::Arc;
 
-    fn write(rt: &mut Runtime<State>, words: &str, y: f32) {
-        rt.pointer_down(300.0, y);
-        rt.pointer_up(300.0, y);
+    fn write(rt: &mut Runtime<State>, words: &str, field: &str) {
+        let (x, y) = rt.find(field).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(0.1);
         for c in words.chars() {
             let key = Key::Text(c.to_string());
@@ -398,16 +386,15 @@ mod tests {
             me: Arc::new(Identity::generate().unwrap()),
         };
         let mut state = State::new(Some(own), String::new());
-        state.page.open = true;
+        state.page.place = Place::Wards;
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
         let mut rt = Runtime::new(state, view, (960.0, 600.0), env);
         rt.frame(0.0);
-        // Where the two fields are on the page.
-        write(&mut rt, "correct horse", 199.0);
-        write(&mut rt, "correct hors", 255.0);
+        write(&mut rt, "correct horse", "password");
+        write(&mut rt, "correct hors", "again");
         assert!(
             rt.state
                 .page
@@ -416,7 +403,7 @@ mod tests {
         );
         rt.state.turn_on();
         assert!(rt.state.access.unattended.is_none(), "they differ");
-        write(&mut rt, "e", 255.0);
+        write(&mut rt, "e", "again");
         rt.state.turn_on();
         assert_eq!(rt.state.notice, "");
         assert!(rt.state.access.unattended.is_some());

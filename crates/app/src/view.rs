@@ -1,23 +1,17 @@
-//! What the window shows. The colours are those of `docs/PLAN.md`; ornaments come with the theme.
+//! What the window shows. The colours are those of `docs/PLAN.md`; what gives them their look is in `theme.rs`.
 
 use crate::computers::computers;
 use crate::install::VERSION;
+use crate::theme::{self, BODY, HEAD, Light, NUMBER, heading};
 use crate::tools::{Side, guest_bar, guest_chat, panel_of, session_bar};
-use crate::{Looking, State, access, label};
+use crate::{Looking, Place, State, access, label};
 use bloodshare_wire::{Button, Message, Permissions};
 use rune::{
-    Color, Cx, Drag, El, Phase, PointerButton, ScrollSpec, SurfaceFit, TextStyle, WheelEvent, col,
-    el, row, text, text_input,
+    Color, Cx, Drag, El, Phase, PointerButton, ScrollSpec, SurfaceFit, WheelEvent, col, el, row,
+    text, text_input,
 };
 use std::sync::atomic::Ordering;
 
-pub(crate) const TITLE: TextStyle = TextStyle::new(30.0, 600.0);
-pub(crate) const HEAD: TextStyle = TextStyle::new(18.0, 600.0);
-pub(crate) const BODY: TextStyle = TextStyle::new(15.0, 400.0);
-
-fn ground() -> Color {
-    Color::srgb(0x0E0B0D)
-}
 pub(crate) fn panel() -> Color {
     Color::srgb(0x171215)
 }
@@ -33,23 +27,31 @@ pub(crate) fn soft() -> Color {
 pub(crate) fn red() -> Color {
     Color::srgb(0xA3122A)
 }
-fn metal() -> Color {
-    Color::srgb(0x3A3C42)
-}
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // What is copied here goes to the other computer only once its window is in front.
     s.front.store(cx.window_focused(), Ordering::Relaxed);
-    let page = match &s.looking {
-        Some(l) if l.open.is_some() => session(l),
-        _ if s.page.open => scrolled("access", access::page(s)),
-        _ => scrolled("home", home(s)),
-    };
-    let mut all = col().w_full().h_full().fill(ground());
-    if let Some(g) = &s.guest {
-        all = all.child(guest_bar(s, g));
+    theme::set(cx);
+    let (width, _) = cx.window_size();
+    let all = theme::stone(col().w_full().h_full()).child(theme::beam());
+    let all = all.children(s.guest.as_ref().map(|g| guest_bar(s, g)));
+    if let Some(l) = s.looking.as_ref().filter(|l| l.open.is_some()) {
+        return all.child(session(l));
     }
-    all.child(page)
+    let page = match s.page.place {
+        Place::Gate => scrolled("gate", gate(s)),
+        Place::Wards => scrolled("wards", access::page(s)),
+        Place::Keep => scrolled("keep", keep(s)),
+    };
+    let pages = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(theme::side(s, width < 820.0))
+        .child(page.w(0.0).h_full());
+    let all = all.child(pages);
+    // Over the bar of a guest the name would hide words.
+    all.children(s.guest.is_none().then(|| theme::plate(width)))
 }
 
 pub(crate) fn bar(fill: Color) -> El {
@@ -69,16 +71,17 @@ pub(crate) fn button(
     act: impl Fn(&mut State) + 'static,
 ) -> El {
     let label = label.into();
-    el().key(key.to_string())
+    let lit = fill == red();
+    theme::enamel(el().key(key.to_string()), lit)
         .role("button")
         .label(label.clone())
         .focusable(true)
-        .h(40.0)
-        .px(16.0)
+        .h(42.0)
+        .px(20.0)
         .center()
-        .radius(4.0)
-        .fill(fill)
-        .border(1.0, metal())
+        .radius(6.0)
+        .hover_brightness(1.3)
+        .press_brightness(0.8)
         .child(text(label).font(BODY).color(ink()))
         .on_press(act)
 }
@@ -93,16 +96,28 @@ fn scrolled(key: &'static str, page: El) -> El {
         .child(page)
 }
 
-fn home(s: &State) -> El {
-    let mut page = col().w_full().padding(32.0).gap(20.0);
-    page = page.child(text("Bloodshare").font(TITLE).color(ink()));
-    page = urgent(s, page);
-    let mut own = card()
+/// A page, with what is urgent first.
+pub(crate) fn page(s: &State) -> El {
+    urgent(
+        s,
+        col().w_full().pt(28.0).pb(28.0).pl(12.0).pr(28.0).gap(20.0),
+    )
+}
+
+fn gate(s: &State) -> El {
+    let mut page = page(s);
+    let light = match (&s.guest, &s.request) {
+        (Some(_), _) => Light::Lit,
+        (None, Some(_)) => Light::Stirs,
+        (None, None) => Light::Dark,
+    };
+    let id = s.server.as_ref().and_then(|s| s.id.as_ref().ok());
+    let big = |words: String| text(words).font(NUMBER).color(ink());
+    let mut own = col()
         .w(0.0)
         .grow(1.0)
-        .child(text("This computer").font(HEAD).color(ink()));
-    let big = |words: String| text(words).font(TITLE).color(ink());
-    let id = s.server.as_ref().and_then(|s| s.id.as_ref().ok());
+        .gap(4.0)
+        .child(heading("This computer"));
     own = match (id, &s.address) {
         (Some(id), Ok(a)) => own
             .child(big(id.to_string()))
@@ -114,15 +129,21 @@ fn home(s: &State) -> El {
     if let (Some(alias), Some(_)) = (&s.alias, id) {
         own = own.child(line(format!("At this server also {alias}")));
     }
+    own = own.child(line(match &s.guest {
+        Some(g) => format!("{} is connected", g.name),
+        None => "Nobody is connected".into(),
+    }));
     if let Some(key) = s.key() {
-        own = own
-            .child(line(format!("Key {key}")))
-            .child(
-                row().child(button("access", "Who may come in", sunk(), |s| {
-                    s.page.open = true;
-                })),
-            );
+        own = own.child(line(format!("Key {key}")));
     }
+    page = page.child(
+        row()
+            .w_full()
+            .gap(20.0)
+            .center_y()
+            .child(theme::mirror(light))
+            .child(own),
+    );
     if let Some(v) = s.newer.filter(|_| s.looking.is_none()) {
         let words = format!("Version {v} of Bloodshare is there. This one is {VERSION}.");
         page = page.child(
@@ -133,13 +154,17 @@ fn home(s: &State) -> El {
                 .child(row().child(placing(s, "update", "Get it", State::update))),
         );
     }
-    page = page.child(row().w_full().gap(20.0).child(own).child(other(s)));
-    // A question comes first, and the window may have no room for both.
-    if s.own.is_some() && s.request.is_none() && s.changed.is_none() && s.looking.is_none() {
-        page = page.child(computers(s)).child(server(s));
-        page = page.children((!s.is_installed()).then(|| installing(s)));
+    page = page.child(other(s));
+    page.children(s.own.is_some().then(|| computers(s)))
+}
+
+fn keep(s: &State) -> El {
+    let page = page(s);
+    if s.own.is_none() {
+        return page;
     }
-    page
+    page.child(server(s))
+        .children((!s.is_installed()).then(|| installing(s)))
 }
 
 /// A button for something that puts a program in its place.
@@ -154,7 +179,7 @@ fn installing(s: &State) -> El {
     card()
         .key("installing")
         .w_full()
-        .child(text("Install").font(HEAD).color(ink()))
+        .child(heading("Install"))
         .child(line(
             "Installed, this computer can be reached while nobody is signed in, also when this \
              window is closed. Guests with the password can then use the sign-in page, \
@@ -165,9 +190,7 @@ fn installing(s: &State) -> El {
 }
 
 fn server(s: &State) -> El {
-    let card = card()
-        .w_full()
-        .child(text("Server").font(HEAD).color(ink()));
+    let card = card().w_full().child(heading("Server"));
     let Some(server) = &s.server else {
         if !s.may_set() {
             return card.child(line(
@@ -271,16 +294,13 @@ pub(crate) fn secret_field(
 }
 
 fn boxed(input: El, label: &'static str, hint: &'static str) -> El {
-    input
+    theme::well(input)
         .label(label)
         .placeholder(hint, soft())
         .color(ink())
         .single_line()
         .h(44.0)
         .padding(12.0)
-        .radius(4.0)
-        .fill(sunk())
-        .border(1.0, metal())
 }
 
 /// Questions and news, which every page shows.
@@ -363,12 +383,7 @@ pub(crate) fn urgent(s: &State, mut page: El) -> El {
 }
 
 pub(crate) fn card() -> El {
-    col()
-        .padding(20.0)
-        .gap(12.0)
-        .radius(6.0)
-        .fill(panel())
-        .border(1.0, metal())
+    theme::frame(col().padding(20.0).gap(12.0))
 }
 
 pub(crate) fn line(words: String) -> El {
@@ -376,10 +391,7 @@ pub(crate) fn line(words: String) -> El {
 }
 
 fn other(s: &State) -> El {
-    let other = card()
-        .w(0.0)
-        .grow(1.0)
-        .child(text("Another computer").font(HEAD).color(ink()));
+    let other = card().w_full().child(heading("Another computer"));
     if let Some(l) = &s.looking {
         let mut other = other.child(line(if l.asking {
             format!("Waiting for someone at {} to answer.", label(&l.target))
@@ -412,12 +424,16 @@ fn other(s: &State) -> El {
     let hint = "ID, name, or address such as 192.168.1.20";
     let field = field(&s.target, "ID, name or address of the other computer", hint)
         .key("target")
-        .w_full()
+        .w(0.0)
+        .grow(1.0)
         .on_edit(|s: &mut State| &mut s.target)
         .on_submit(|s: &mut State, _| s.connect());
-    other.child(field).child(
+    other.child(
         row()
+            .w_full()
             .gap(12.0)
+            .center_y()
+            .child(field)
             .child(button("connect", "Connect", red(), State::connect))
             .child(button("wake", "Wake up", sunk(), State::wake_up)),
     )
@@ -669,9 +685,9 @@ mod tests {
         rt.invalidate();
         rt.frame(0.1);
         heard.try_iter().for_each(drop);
-        // The first row, right of the picture and below the bar, the path and the buttons.
-        rt.pointer_down(700.0, 185.0);
-        rt.pointer_up(700.0, 185.0);
+        let (x, y) = rt.find("folder 0/open").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(0.1);
         let asked: Vec<_> = heard.try_iter().collect();
         let path = "C:\\folder 0".into();
