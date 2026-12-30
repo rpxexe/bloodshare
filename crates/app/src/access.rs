@@ -28,17 +28,24 @@ impl State {
     /// In force once it is saved, and not at all when it cannot be saved.
     pub(crate) fn change_access(&mut self, change: impl FnOnce(&mut Access)) -> bool {
         let Some(own) = &self.own else { return false };
+        if !self.may_set() {
+            self.notice = "Only an administrator can change this.".into();
+            return false;
+        }
         if self.page.unreadable {
             self.notice = "Nothing was changed: the access settings cannot be read.".into();
             return false;
         }
         let mut access = self.access.clone();
         change(&mut access);
-        if let Err(e) = own.store.set_access(&access) {
+        // The installed Bloodshare saves them itself.
+        if !self.is_installed()
+            && let Err(e) = own.store.set_access(&access)
+        {
             self.notice = format!("The access settings cannot be saved: {e}");
             return false;
         }
-        if let Some(h) = &self.host {
+        if let Some(h) = &self.desk {
             h.set_access(access.clone());
         }
         self.access = access;
@@ -124,12 +131,32 @@ pub(crate) fn page(s: &State) -> El {
             })),
     );
     let mut page = urgent(s, page);
+    if !s.may_set() {
+        return page.child(
+            card()
+                .w_full()
+                .child(head(
+                    "These settings are for everyone who uses this computer",
+                ))
+                .child(line(
+                    "Bloodshare is installed here, so only an administrator can see and change \
+                     who may come in."
+                        .into(),
+                ))
+                .child(row().child(button(
+                    "become-admin",
+                    "Continue as administrator",
+                    red(),
+                    State::become_admin,
+                ))),
+        );
+    }
     if !s.page.unreadable {
         page = page.child(unattended(s));
         if let Some(u) = &s.access.unattended {
             page = page.child(two_factor(s, u));
         }
-        page = page.child(list(s));
+        page = page.child(list(s)).child(nearby(s));
     }
     page
 }
@@ -165,7 +192,12 @@ fn unattended(s: &State) -> El {
     }
     card.child(line(format!(
         "Off. With a password of at least {MIN_PASSWORD} characters, you can open this computer \
-         from elsewhere while Bloodshare runs here."
+         from elsewhere while {}.",
+        if s.is_installed() {
+            "it is on"
+        } else {
+            "Bloodshare runs here"
+        }
     )))
     .child(
         secret_field(&s.page.password, "New password", "New password")
@@ -289,6 +321,26 @@ fn list(s: &State) -> El {
         card = card.child(entry(l));
     }
     card
+}
+
+fn nearby(s: &State) -> El {
+    let hidden = s.access.hidden;
+    let (words, turn) = if hidden {
+        ("Computers in this network do not find this one.", "Show it")
+    } else {
+        (
+            "Computers in this network that search for others see the name of this one. They still \
+             have to ask to come in.",
+            "Hide it",
+        )
+    };
+    card()
+        .w_full()
+        .child(head("In this network"))
+        .child(line(words.into()))
+        .child(row().child(button("hidden", turn, sunk(), |s| {
+            s.change_access(|a| a.hidden = !a.hidden);
+        })))
 }
 
 fn entry(l: &Listed) -> El {

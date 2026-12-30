@@ -24,6 +24,9 @@ pub struct Access {
     pub only_listed: bool,
     #[serde(default)]
     pub list: Vec<Listed>,
+    /// Others who look around in this network do not find this computer.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,6 +78,17 @@ impl Access {
             only_listed: true,
             ..Self::default()
         }
+    }
+
+    /// The same without the hash of the password and the secret for codes, for people who may see the
+    /// settings and not change them.
+    pub fn without_secrets(&self) -> Self {
+        let mut shown = self.clone();
+        if let Some(u) = &mut shown.unattended {
+            u.hash.clear();
+            u.two_factor = u.two_factor.as_ref().map(|_| TwoFactor([0; 20]));
+        }
+        shown
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
@@ -232,6 +246,9 @@ mod tests {
         assert!(!String::from_utf8_lossy(&saved).contains("a long password"));
         let access = Access::from_bytes(&saved).unwrap();
         assert_eq!(open(&access, "a long password", &code), Some(true));
+        let shown = access.without_secrets();
+        assert_eq!(open(&shown, "a long password", &code), None);
+        assert!(shown.unattended.is_some_and(|u| u.two_factor.is_some()));
     }
 
     #[test]

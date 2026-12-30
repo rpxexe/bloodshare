@@ -1,3 +1,5 @@
+use crate::desktop::is_agent;
+use crate::person::person_name;
 use crate::{displays, drives};
 use std::io;
 use std::net::UdpSocket;
@@ -19,7 +21,10 @@ pub fn information() -> Vec<(String, String)> {
     let mut add = |name: &str, value: String| all.push((name.to_owned(), value));
     let env = |name| std::env::var(name).unwrap_or_default();
     add("Computer", env("COMPUTERNAME"));
-    add("Person", env("USERNAME"));
+    add(
+        "Person",
+        person_name().unwrap_or_else(|| "Nobody is signed in".into()),
+    );
     let windows = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let part = |name| registry(windows, name).unwrap_or_default();
     // Windows 11 still calls itself 10 here. Its builds begin at 22000.
@@ -91,8 +96,26 @@ pub fn lock() -> Result<(), String> {
     unsafe { LockWorkStation() }.map_err(|e| e.message())
 }
 
-/// Restarts Windows in ten seconds, and starts this program again once this person has signed in.
+/// Restarts Windows in ten seconds. This program starts again once this person has signed in, unless
+/// it is installed: then it is there before that.
 pub fn restart() -> Result<(), String> {
+    if !is_agent() {
+        start_after_sign_in()?;
+    }
+    let root = std::env::var_os("SystemRoot").ok_or("Windows gave no folder of its own")?;
+    let tool = std::path::Path::new(&root).join("System32\\shutdown.exe");
+    let why = "Restarted from another computer through Bloodshare";
+    let done = Command::new(tool)
+        .args(["/r", "/t", "10", "/c", why])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !done.success() {
+        return Err("Windows does not allow a restart now.".into());
+    }
+    Ok(())
+}
+
+fn start_after_sign_in() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let command = format!("\"{}\"", program.display());
     let words: Vec<u16> = command.encode_utf16().chain([0]).collect();
@@ -108,18 +131,7 @@ pub fn restart() -> Result<(), String> {
         )
     }
     .ok()
-    .map_err(|e| e.message())?;
-    let root = std::env::var_os("SystemRoot").ok_or("Windows gave no folder of its own")?;
-    let tool = std::path::Path::new(&root).join("System32\\shutdown.exe");
-    let why = "Restarted from another computer through Bloodshare";
-    let done = Command::new(tool)
-        .args(["/r", "/t", "10", "/c", why])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !done.success() {
-        return Err("Windows does not allow a restart now.".into());
-    }
-    Ok(())
+    .map_err(|e| e.message())
 }
 
 /// The hardware addresses of the network cards in use, by which a sleeping computer is woken.

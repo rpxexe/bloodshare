@@ -1,18 +1,19 @@
 use crate::Access;
-use crate::files::{self, Files, JOBS, Job};
+use crate::files::{self, Discard, Files, JOBS, Job};
 use crate::line::{tidy, write};
+use crate::nearby::{Nearby, answer};
 use crate::rules::{Action, Guest, Tries};
 use crate::tunnel::{Tunnels, is_about_tunnels};
 use bloodshare_host::{
-    Board, Clipboard, Curtain, Encoder, Input, Listener, MAX_CLIPBOARD, Picture, Screen, adapters,
-    displays, information, pack, recycle,
+    Board, Clipboard, Curtain, Encoder, Input, Listener, MAX_CLIPBOARD, Picture, Screen,
+    act_as_person, adapters, displays, information, pack, recycle, recycle_for_person,
 };
 use bloodshare_wire::{
-    DeviceId, Error, Identity, Message, PATIENCE, PeerKey, Permissions, Purpose, Quality, Receiver,
-    Until, accept,
+    Alias, DeviceId, Error, Identity, Message, PATIENCE, PeerKey, Permissions, Purpose, Quality,
+    Receiver, Until, accept,
 };
 use std::io::ErrorKind;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -31,6 +32,8 @@ const REPEAT: Duration = Duration::from_millis(500);
 /// Strangers can connect before anyone accepts them, so only so many at a time.
 const MAX_CONNECTIONS: usize = 8;
 const MAX_NAME: usize = 64;
+/// How long a guest may go on talking after the session has ended.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 /// The most a viewer may say before it is let in.
 const SHORT: usize = 2048;
 
@@ -46,8 +49,15 @@ pub enum HostEvent {
         /// `None` when it came through the server.
         address: Option<SocketAddr>,
     },
-    /// The guest wants this computer to look at the guest's instead. With the number of its ID.
-    SwitchSides { id: Option<u32> },
+    /// The guest wants this computer to look at the guest's instead. With the number of its ID, and
+    /// the key it will show then if that is another one.
+    SwitchSides {
+        id: Option<u32>,
+        key: Option<PeerKey>,
+    },
+    /// Only from [`Host::for_system`], for a guest that was let in with the rights of a person: move
+    /// the mouse and keyboard with those rights. `None` lets go of all that is held.
+    Hands(Option<Message>),
     /// The guest wrote something.
     Chat(String),
     /// `problem` says why, when it was this computer that could not go on.
@@ -55,6 +65,9 @@ pub enum HostEvent {
     /// The line to the server: this computer's ID while it is open, or why it is not. A line that
     /// broke is tried again.
     Server(Result<DeviceId, String>),
+    /// What came of [`Online::set_alias`](crate::Online::set_alias): the name that this computer has
+    /// now, or why not the one it wanted.
+    Alias(Result<Option<Alias>, String>),
 }
 
 pub struct Request {
@@ -63,22 +76,70 @@ pub struct Request {
     pub name: String,
     /// `None` when it came through the server.
     pub address: Option<SocketAddr>,
-    answer: mpsc::Sender<Permissions>,
+    answer: mpsc::Sender<Grant>,
+}
+
+/// What a guest may do, and with whose rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub permissions: Permissions,
+    /// Whoever let the guest in has no more rights than a person at the screen. So the guest gets no
+    /// more either: no prompts for administrators, no sign-in page, no Ctrl+Alt+Del. Of use only
+    /// where Bloodshare runs as the system.
+    pub as_person: bool,
 }
 
 impl Request {
+    /// A request that was made elsewhere. The answer comes out of the receiver; when that ends
+    /// without one, it was refused.
+    pub fn new(
+        key: PeerKey,
+        name: String,
+        address: Option<SocketAddr>,
+    ) -> (Self, mpsc::Receiver<Grant>) {
+        let (answer, answered) = mpsc::channel();
+        let request = Self {
+            key,
+            name,
+            address,
+            answer,
+        };
+        (request, answered)
+    }
+
     /// Lets the viewer in. Dropping the request refuses it.
     pub fn accept(self, permissions: Permissions) {
-        self.answer.send(permissions).ok();
+        self.grant(Grant {
+            permissions,
+            as_person: false,
+        });
+    }
+
+    pub fn grant(self, grant: Grant) {
+        self.answer.send(grant).ok();
     }
 }
 
 type Rules = Arc<Mutex<Guest>>;
 type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
 /// Makes what acts on this computer for a guest: mouse, keyboard, clipboard, drawing, curtain,
-/// and locking.
-type Apply = Arc<dyn Fn(Rules, mpsc::Sender<Message>) -> Act + Send + Sync>;
+/// and locking. With events, the mouse and keyboard are left to [`HostEvent::Hands`].
+type Apply = Arc<dyn Fn(Rules, mpsc::Sender<Message>, Option<Events>) -> Act + Send + Sync>;
 type Act = Box<dyn FnMut(&Message) + Send>;
+
+/// Whose mouse and keyboard rights a guest has.
+enum Reach {
+    Own(Input),
+    Person(PersonsHands),
+}
+
+struct PersonsHands(Events);
+
+impl Drop for PersonsHands {
+    fn drop(&mut self) {
+        (self.0)(HostEvent::Hands(None));
+    }
+}
 
 fn complain(say: &mpsc::Sender<Message>, what: &str, why: &str) {
     let text = format!("{what}: {why}");
@@ -131,8 +192,12 @@ pub(crate) struct Shared {
     access: Mutex<Access>,
     tries: Mutex<AllTries>,
     /// A computer that may come in without a question until then.
-    expected: Mutex<Option<(PeerKey, Permissions, Instant)>>,
+    expected: Mutex<Option<(PeerKey, Grant, Instant)>>,
     pub(crate) open: Arc<AtomicUsize>,
+    /// Whether this program is the system, and must take the part of a person for their files.
+    system: bool,
+    /// The key that the person here shows when they look at others, if it is not the one of `me`.
+    other_key: Mutex<Option<PeerKey>>,
 }
 
 impl Host {
@@ -142,8 +207,25 @@ impl Host {
         access: Access,
         events: impl Fn(HostEvent) + Send + Sync + 'static,
     ) -> Self {
-        let apply: Apply = Arc::new(|rules, tell| {
-            let mut input = Input::default();
+        Self::with(me, access, Arc::new(events), Self::hands(), false)
+    }
+
+    /// For the program that the service runs. It is the system, which may do anything here, so a
+    /// guest gets at files only as the person who is signed in.
+    pub fn for_system(
+        me: Arc<Identity>,
+        access: Access,
+        events: impl Fn(HostEvent) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with(me, access, Arc::new(events), Self::hands(), true)
+    }
+
+    fn hands() -> Apply {
+        let apply: Apply = Arc::new(|rules, tell, person| {
+            let mut hands = match person {
+                Some(events) => Reach::Person(PersonsHands(events)),
+                None => Reach::Own(Input::default()),
+            };
             let mut display = 0;
             let mut board: Option<Board> = None;
             let mut curtain: Option<Curtain> = None;
@@ -184,6 +266,16 @@ impl Host {
                         complain(&say, "It cannot be locked", &e);
                     }
                 }
+                Message::SecureAttention if matches!(hands, Reach::Person(_)) => {
+                    let why = "Only a guest who came with the password, or was let in by an \
+                               administrator, may do this.";
+                    complain(&say, "Ctrl+Alt+Del cannot be pressed", why);
+                }
+                Message::SecureAttention => {
+                    if let Err(e) = bloodshare_host::attention() {
+                        complain(&say, "Ctrl+Alt+Del cannot be pressed", &e);
+                    }
+                }
                 Message::Restart => {
                     if let Err(e) = bloodshare_host::restart() {
                         complain(&say, "It cannot be restarted", &e);
@@ -193,14 +285,23 @@ impl Host {
                     if let Message::ShowDisplay { index } = m {
                         display = usize::from(*index);
                     }
-                    input.apply(m);
+                    match &mut hands {
+                        Reach::Own(input) => drop(input.apply(m)),
+                        Reach::Person(p) => (p.0)(HostEvent::Hands(Some(m.clone()))),
+                    }
                 }
             })
         });
-        Self::with(me, access, Arc::new(events), apply)
+        apply
     }
 
-    pub(crate) fn with(me: Arc<Identity>, access: Access, events: Events, apply: Apply) -> Self {
+    pub(crate) fn with(
+        me: Arc<Identity>,
+        access: Access,
+        events: Events,
+        apply: Apply,
+        system: bool,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 me,
@@ -211,6 +312,8 @@ impl Host {
                 tries: Mutex::default(),
                 expected: Mutex::default(),
                 open: Arc::default(),
+                system,
+                other_key: Mutex::default(),
             }),
         }
     }
@@ -253,9 +356,32 @@ impl Host {
 
     /// Lets the computer with this key in once without a question, if it comes within a minute.
     /// For when the person here has just asked it to look.
-    pub fn expect(&self, key: PeerKey, permissions: Permissions) {
+    pub fn expect(&self, key: PeerKey, grant: Grant) {
         let until = Instant::now() + Duration::from_secs(60);
-        *lock(&self.shared.expected) = Some((key, permissions, until));
+        *lock(&self.shared.expected) = Some((key, grant, until));
+    }
+
+    /// Which key the person here shows when they look at others. The guest needs it to let them in
+    /// when the sides are switched.
+    pub fn set_other_key(&self, key: PeerKey) {
+        *lock(&self.shared.other_key) = Some(key);
+        if let Some(guest) = &*lock(&self.shared.guest) {
+            guest.say(Message::OtherKey { key });
+        }
+    }
+
+    /// Answers those who look around in this network, unless the settings say otherwise. `port` is
+    /// where [`Self::listen`] listens.
+    pub fn be_found(&self, socket: UdpSocket, name: String, port: u16) {
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let me = Nearby {
+                key: shared.me.public(),
+                name,
+                address: SocketAddr::from(([0, 0, 0, 0], port)),
+            };
+            answer(&socket, &me, || !lock(&shared.access).hidden);
+        });
     }
 
     /// Writes to the guest, if a session is open.
@@ -275,10 +401,10 @@ impl Guests {
 }
 
 impl Shared {
-    fn is_expected(&self, key: PeerKey) -> Option<Permissions> {
+    fn is_expected(&self, key: PeerKey) -> Option<Grant> {
         let now = Instant::now();
         let it = lock(&self.expected).take_if(|(k, _, until)| *k == key && now < *until);
-        it.map(|(_, permissions, _)| permissions)
+        it.map(|(_, grant, _)| grant)
     }
 
     /// What the password allows, or how long to wait for the next try.
@@ -417,10 +543,12 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
         Ok(opened.ok())
     };
     let answer = wait_for_answer(stream, &seat.guest.rules, &answered, &mut try_password);
-    let Some((permissions, by_password)) = answer else {
+    let Some((grant, by_password)) = answer else {
         events(HostEvent::Withdrawn);
         return sender.send(&mut &*stream, &Message::Refused);
     };
+    let permissions = grant.permissions;
+    let as_person = shared.system && grant.as_person;
     if by_password {
         events(HostEvent::Withdrawn);
     }
@@ -437,12 +565,26 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
     stream.set_read_timeout(Some(PATIENCE))?;
     let (tell, words) = mpsc::channel();
     *lock(&seat.guest.tell) = Some(tell.clone());
-    let room = Room::new(seat.guest.rules.clone(), tell, &shared.apply);
+    let room = Room::new(
+        seat.guest.rules.clone(),
+        tell,
+        &shared.apply,
+        as_person.then(|| events.clone()),
+    );
     let problem = std::thread::scope(|scope| {
         let macs = adapters();
         room.say(Message::Adapters { macs });
-        // When it ends it closes the connection, which wakes `obey`.
-        scope.spawn(|| write(stream, sender, words));
+        if let Some(key) = *lock(&shared.other_key) {
+            room.say(Message::OtherKey { key });
+        }
+        // When it cannot go on it closes the connection, which wakes `obey`.
+        let (obeyed, over) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            write(stream, sender, words);
+            // The viewer closes the connection. One that does not may not keep the place.
+            over.recv_timeout(LAST_WORDS).ok();
+            stream.shutdown(Shutdown::Both).ok();
+        });
         let screen = scope.spawn(|| {
             let problem = show(&room);
             room.say(Message::End);
@@ -451,10 +593,20 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
         scope.spawn(|| play(&room));
         let (work, jobs) = mpsc::sync_channel(JOBS);
         scope.spawn(|| {
-            let files = Files::new(room.tell.clone(), Box::new(|_| {}), Some(recycle));
-            files.serve(jobs, || room.allows(Action::Files));
+            let system = shared.system;
+            let discard = if system {
+                recycle_for_person
+            } else {
+                recycle as Discard
+            };
+            let files = Files::new(room.tell.clone(), Box::new(|_| {}), Some(discard));
+            // Asked before each job, as somebody else may have signed in.
+            files.serve(jobs, || {
+                room.allows(Action::Files) && (!system || act_as_person())
+            });
         });
         obey(stream, &mut receiver, &room, shared, &work);
+        drop(obeyed);
         lock(&seat.guest.rules).end();
         room.tunnels.end(true);
         // For when `show` could not.
@@ -473,6 +625,8 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
 struct Room {
     rules: Rules,
     tell: mpsc::Sender<Message>,
+    /// See [`Grant::as_person`].
+    as_person: bool,
     /// Pictures that the viewer has not shown yet.
     flying: AtomicU32,
     display: AtomicU8,
@@ -493,9 +647,15 @@ struct Hands {
 }
 
 impl Room {
-    fn new(rules: Rules, tell: mpsc::Sender<Message>, apply: &Apply) -> Self {
+    fn new(
+        rules: Rules,
+        tell: mpsc::Sender<Message>,
+        apply: &Apply,
+        person: Option<Events>,
+    ) -> Self {
+        let as_person = person.is_some();
         let (apply, to_rules, say) = (apply.clone(), rules.clone(), tell.clone());
-        let make = Box::new(move || apply(to_rules.clone(), say.clone()));
+        let make = Box::new(move || apply(to_rules.clone(), say.clone(), person.clone()));
         Self {
             hands: Mutex::new(Hands {
                 act: make(),
@@ -503,6 +663,7 @@ impl Room {
                 used: Vec::new(),
             }),
             rules,
+            as_person,
             tunnels: Tunnels::new(tell.clone()),
             tell,
             flying: AtomicU32::new(0),
@@ -560,12 +721,12 @@ impl Room {
 fn wait_for_answer(
     stream: &TcpStream,
     rules: &Mutex<Guest>,
-    answered: &mpsc::Receiver<Permissions>,
+    answered: &mpsc::Receiver<Grant>,
     try_password: &mut dyn FnMut(&TcpStream) -> Result<Option<Permissions>, Error>,
-) -> Option<(Permissions, bool)> {
+) -> Option<(Grant, bool)> {
     loop {
         match answered.recv_timeout(Duration::from_millis(200)) {
-            Ok(p) => return lock(rules).accept(p).then_some((p, false)),
+            Ok(g) => return lock(rules).accept(g.permissions).then_some((g, false)),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 lock(rules).refuse();
                 return None;
@@ -580,7 +741,11 @@ fn wait_for_answer(
             Ok(0) => return None,
             Ok(_) => {
                 if let Some(p) = try_password(stream).ok()? {
-                    return lock(rules).accept(p).then_some((p, true));
+                    let grant = Grant {
+                        permissions: p,
+                        as_person: false,
+                    };
+                    return lock(rules).accept(p).then_some((grant, true));
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -600,6 +765,7 @@ fn obey(
     shared: &Shared,
     work: &mpsc::SyncSender<Job>,
 ) {
+    let mut other_key = None;
     loop {
         let message = match receiver.receive_up_to(MAX_WORDS, &mut stream) {
             Ok(m) => m,
@@ -619,6 +785,7 @@ fn obey(
             | Message::Wheel { .. }
             | Message::Key { .. }
             | Message::Draw { .. }
+            | Message::SecureAttention
             | Message::WipeDrawing => room.act(Action::Input, &message),
             Message::Clipboard { .. } => room.act(Action::Clipboard, &message),
             Message::SetPrivacy { .. } => room.act(Action::Privacy, &message),
@@ -630,7 +797,11 @@ fn obey(
                     room.say(Message::Information { lines });
                 }
             }
-            Message::SwitchSides { id } => (shared.events)(HostEvent::SwitchSides { id }),
+            Message::OtherKey { key } => other_key = Some(key),
+            Message::SwitchSides { id } => {
+                let key = other_key;
+                (shared.events)(HostEvent::SwitchSides { id, key });
+            }
             Message::TunnelOpen { id, host, port } => {
                 if room.allows(Action::Tunnel) {
                     room.tunnels.open(id, host, port);
@@ -675,7 +846,7 @@ fn show(room: &Room) -> Option<String> {
         };
         tell_count(count);
         let mut looked = Instant::now();
-        let mut screen = Some(Screen::open(0)?);
+        let mut screen = Some(Screen::open(0, !room.as_person)?);
         let mut picture = Picture::default();
         let mut encoder: Option<(Encoder, Quality)> = None;
         let mut sent = Instant::now();
@@ -695,7 +866,7 @@ fn show(room: &Room) -> Option<String> {
                 shown = wanted;
                 // The old one goes first, as Windows allows only one for each display.
                 drop(screen.take());
-                screen = Some(Screen::open(shown.into())?);
+                screen = Some(Screen::open(shown.into(), !room.as_person)?);
                 picture = Picture::default();
             }
             if room.flying.load(Ordering::Relaxed) >= AHEAD {

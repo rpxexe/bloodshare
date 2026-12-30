@@ -3,13 +3,13 @@
 
 use crate::view::{BODY, HEAD, bar, button, card, field, ink, line, panel, red, soft, sunk};
 use crate::{Looking, PORT, State};
-use bloodshare_session::{Target, Transfer, TransferState, Tunnel};
+use bloodshare_session::{Target, Transfer, TransferState, Tunnel, Who};
 use bloodshare_wire::{DeviceId, Entry, Message, PeerKey, Permissions, Quality};
 use rune::{El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 type Get = fn(Permissions) -> bool;
 type Turn = fn(&mut Permissions);
@@ -85,8 +85,9 @@ pub(crate) struct Guest {
     pub(crate) name: String,
     pub(crate) permissions: Permissions,
     pub(crate) address: Option<SocketAddr>,
-    /// The guest wants to be looked at instead. With the number of its ID.
-    pub(crate) offers: Option<Option<u32>>,
+    /// The guest wants to be looked at instead. With the number of its ID, and its key if that is
+    /// another one then.
+    pub(crate) offers: Option<(Option<u32>, Option<PeerKey>)>,
     pub(crate) chat: Chat,
 }
 
@@ -165,6 +166,8 @@ pub(crate) struct Tools {
     pub(crate) drawing: bool,
     /// The next click on "Restart" does it.
     sure: bool,
+    /// When the other computer was told to restart.
+    pub(crate) restarted: Option<Instant>,
     pub(crate) information: Vec<(String, String)>,
     to: TextEdit,
     tunnels: Vec<(String, Tunnel)>,
@@ -387,14 +390,16 @@ fn place(typed: &str) -> Option<(String, u16)> {
 impl State {
     /// Asks the other computer to look at this one, and lets it in when it does.
     fn switch_sides(&mut self) {
-        let Some(h) = &self.host else {
+        let Some(h) = &self.desk else {
             self.say_news("This computer cannot be called, so the sides cannot be switched.");
             return;
         };
-        let Some(key) = self.looking.as_ref().and_then(|l| l.key) else {
-            return;
-        };
+        let key = self.looking.as_ref().and_then(|l| l.other_key.or(l.key));
+        let Some(key) = key else { return };
         h.expect(key, Permissions::CONTROL);
+        if let Some(s) = &self.service {
+            self.tell(Message::OtherKey { key: s.key });
+        }
         let id = self.server.as_ref().and_then(|s| s.id.as_ref().ok());
         self.tell(Message::SwitchSides {
             id: id.map(|i| i.number()),
@@ -411,17 +416,17 @@ impl State {
     /// Looks at the guest instead.
     fn look_back(&mut self) {
         let Some(g) = &self.guest else { return };
-        let id = g.offers.flatten().and_then(DeviceId::new);
+        let (id, key) = g.offers.unwrap_or_default();
+        let (id, key) = (id.and_then(DeviceId::new), key.unwrap_or(g.key));
         let target = match (g.address, id, &self.server) {
             (Some(a), ..) => Target::Address(SocketAddr::new(a.ip(), PORT)),
-            (None, Some(id), Some(s)) => Target::Id(s.address.clone(), id),
+            (None, Some(id), Some(s)) => Target::Server(s.address.clone(), Who::Id(id)),
             _ => {
                 self.notice = "There is no way to reach that computer from here.".into();
                 return;
             }
         };
-        let key = g.key;
-        if let Some(h) = &self.host {
+        if let Some(h) = &self.desk {
             h.end_session();
         }
         self.connect_to(target, Some(key));
@@ -429,7 +434,7 @@ impl State {
 
     fn chat_to_guest(&mut self) {
         let text = self.guest.as_mut().and_then(|g| g.chat.take());
-        if let (Some(text), Some(h)) = (text, &self.host) {
+        if let (Some(text), Some(h)) = (text, &self.desk) {
             h.chat(text);
         }
     }
@@ -455,7 +460,7 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
         .gap(12.0)
         .center_y()
         .child(who.font(BODY).color(ink()).w(0.0).grow(1.0).wrap())
-        .children((!s.access.is_listed(*key)).then(|| {
+        .children((s.may_set() && !s.access.is_listed(*key)).then(|| {
             button("list-guest", "Add to list", sunk(), |s| {
                 if let Some((key, name)) = s.guest.as_ref().map(|g| (g.key, g.name.clone())) {
                     s.change_access(|a| a.put(key, name, false));
@@ -463,7 +468,7 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
             })
         }))
         .child(button("end-guest", "End session", sunk(), |s| {
-            if let Some(h) = &s.host {
+            if let Some(h) = &s.desk {
                 h.end_session();
             }
         }));
@@ -472,7 +477,7 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
         .gap(12.0)
         .child(
             toggles("guest", *permissions, |s, p| {
-                if let (Some(h), Some(g)) = (&s.host, &mut s.guest)
+                if let (Some(h), Some(g)) = (&s.desk, &mut s.guest)
                     && h.allow(p)
                 {
                     g.permissions = p;
@@ -709,6 +714,11 @@ fn tools(l: &Looking, all: El) -> El {
                 "information",
                 "System information",
                 Message::AskInformation,
+            )))
+            .child(group().child(send(
+                "attention",
+                "Press Ctrl+Alt+Del",
+                Message::SecureAttention,
             )));
     }
     for (name, value) in &t.information {
@@ -738,6 +748,7 @@ fn tools(l: &Looking, all: El) -> El {
                 red(),
                 on(|l| {
                     l.tools.sure = false;
+                    l.tools.restarted = Some(Instant::now());
                     l.out.send(Message::Restart).ok();
                 }),
             )
@@ -751,7 +762,9 @@ fn tools(l: &Looking, all: El) -> El {
                     .child(restart),
             )
             .child(line(
-                "Bloodshare starts again there once somebody has signed in.".into(),
+                "After a restart it is called again until it is back: at once where Bloodshare is \
+                 installed, and else when somebody has signed in there."
+                    .into(),
             ));
     }
     page = page.child(group().child(button(

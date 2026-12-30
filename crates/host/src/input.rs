@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Moves the mouse and keyboard for a guest. Whether the guest may is for the caller to check.
 ///
 /// Windows itself keeps this away from programs that run as administrator, unless Bloodshare
-/// does too.
+/// does too, or is installed.
 pub struct Input {
     send: fn(&[INPUT]),
     /// What the guest holds down. Let go when the session ends, however it ends.
@@ -115,8 +115,9 @@ fn absolute(at: u16, start: i32, length: i32, all_start: i32, all: i32) -> i32 {
 }
 
 fn send(inputs: &[INPUT]) {
+    crate::desktop::follow();
     // SAFETY: the size is that of the elements. It fails only where Windows bars it, as on the
-    // lock screen, and then there is nothing to do about it.
+    // lock screen without the service, and then there is nothing to do about it.
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
 }
 

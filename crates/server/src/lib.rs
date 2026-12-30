@@ -9,14 +9,16 @@ mod registry;
 mod relay;
 
 use bloodshare_wire::{
-    DeviceId, Error, FromServer, Identity, PATIENCE, PeerKey, Purpose, Receiver, Sender, Ticket,
-    ToServer, Until, accept,
+    DeviceId, Error, FromServer, Identity, MAX_RELEASE, PATIENCE, PeerKey, Purpose, Receiver,
+    Release, Sender, Ticket, ToServer, Until, accept,
 };
 use limits::{Limits, Place};
-use registry::Registry;
+use registry::{Aliases, Registry};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -24,6 +26,8 @@ use std::time::Duration;
 
 /// No message to the server comes near this.
 const SHORT: usize = 256;
+/// How much of a release goes into one message.
+const PART: u64 = 32 * 1024;
 /// Computers say something every 25 seconds.
 const SILENCE: Duration = Duration::from_secs(70);
 /// A line needs little: its buffers are on the heap.
@@ -37,6 +41,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Server {
     me: Identity,
     registry: Mutex<Registry>,
+    aliases: Mutex<Aliases>,
+    /// The newest Bloodshare, for those who have an older one. It may be missing.
+    release: PathBuf,
     online: Mutex<HashMap<DeviceId, Computer>>,
     calls: Mutex<HashMap<Ticket, Call>>,
     limits: Arc<Limits>,
@@ -106,6 +113,8 @@ impl Server {
         Ok(Arc::new(Self {
             me: registry::identity(&folder.join("server.key"))?,
             registry: Mutex::new(Registry::open(&folder.join("ids.txt"))?),
+            aliases: Mutex::new(Aliases::open(&folder.join("aliases.txt"))?),
+            release: folder.join("release"),
             online: Mutex::default(),
             calls: Mutex::default(),
             limits: Arc::default(),
@@ -156,9 +165,13 @@ impl Server {
         };
         match first {
             ToServer::Online { near } => self.online(caller, near),
-            ToServer::Call { id } => self.call(caller, id),
+            ToServer::Call { id } => self.call(caller, |_| Some(id)),
+            ToServer::CallAlias { alias } => self.call(caller, |s| lock(&s.aliases).id(&alias)),
+            ToServer::AskRelease => self.hand_out(caller),
             ToServer::Take { ticket } => self.take(caller, ticket),
-            ToServer::Ping | ToServer::Relay => Err(Error::Malformed),
+            ToServer::Ping | ToServer::Relay | ToServer::SetAlias { .. } | ToServer::GetRelease => {
+                Err(Error::Malformed)
+            }
         }
     }
 
@@ -196,7 +209,7 @@ impl Server {
         if let Some(old) = old {
             old.line.stream.shutdown(Shutdown::Both).ok();
         }
-        let ended = self.keep(&line, &mut c.receiver);
+        let ended = self.keep(&line, &mut c.receiver, id, &c.place);
         let mut online = lock(&self.online);
         if online.get(&id).is_some_and(|o| o.number == number) {
             online.remove(&id);
@@ -204,21 +217,36 @@ impl Server {
         ended
     }
 
-    fn keep(&self, line: &Line, receiver: &mut Receiver) -> Result<(), Error> {
+    fn keep(
+        &self,
+        line: &Line,
+        receiver: &mut Receiver,
+        id: DeviceId,
+        place: &Place,
+    ) -> Result<(), Error> {
         line.stream.set_read_timeout(Some(SILENCE))?;
         loop {
             match receiver.receive_up_to(SHORT, &mut &line.stream)? {
                 ToServer::Ping => line.say(&FromServer::Pong)?,
+                // It tells whether a name is taken, so it counts as a call.
+                ToServer::SetAlias { .. } if !place.may_call() => line.say(&FromServer::TooMany)?,
+                ToServer::SetAlias { alias } => {
+                    let set = lock(&self.aliases)
+                        .set(id, alias)
+                        .inspect_err(|e| eprintln!("an alias cannot be saved: {e}"))?;
+                    line.say(&FromServer::AliasSet(set))?;
+                }
                 _ => return Err(Error::Malformed),
             }
         }
     }
 
-    fn call(&self, mut c: Caller, id: DeviceId) -> Result<(), Error> {
+    fn call(&self, mut c: Caller, id: impl FnOnce(&Self) -> Option<DeviceId>) -> Result<(), Error> {
         if !c.place.may_call() {
             return c.sender.send(&mut &c.stream, &FromServer::TooMany);
         }
-        let Some(other) = lock(&self.online).get(&id).cloned() else {
+        let id = id(self);
+        let Some(other) = id.and_then(|id| lock(&self.online).get(&id).cloned()) else {
             return c.sender.send(&mut &c.stream, &FromServer::Unavailable);
         };
         let found = FromServer::Found {
@@ -237,6 +265,44 @@ impl Server {
         c.sender.send(&mut &c.stream, &FromServer::Joined)?;
         relay::pass_on(&c.stream, &host.stream);
         Ok(())
+    }
+
+    /// Tells which version there is, and sends it to those who want it. It is read each time, so
+    /// that the owner can replace it while the server runs.
+    fn hand_out(&self, mut c: Caller) -> Result<(), Error> {
+        if !c.place.may_call() {
+            return c.sender.send(&mut &c.stream, &FromServer::TooMany);
+        }
+        let found = File::open(&self.release).ok().and_then(|mut file| {
+            let size = file.metadata().ok()?.len();
+            let mut head = [0; 128];
+            let n = file.read(&mut head).ok()?;
+            file.rewind().ok()?;
+            let version = Release::claimed_version(&head[..n])?;
+            let fits = size <= MAX_RELEASE as u64;
+            Some((file, version, fits.then_some(size as u32)?))
+        });
+        let Some((file, version, size)) = found else {
+            return c.sender.send(&mut &c.stream, &FromServer::Unavailable);
+        };
+        let release = FromServer::Release { version, size };
+        c.sender.send(&mut &c.stream, &release)?;
+        let mut limited = Until::patient(&c.stream);
+        let ToServer::GetRelease = c.receiver.receive_up_to(SHORT, &mut limited)? else {
+            return Err(Error::Malformed);
+        };
+        if !c.place.may_download() {
+            return c.sender.send(&mut &c.stream, &FromServer::TooMany);
+        }
+        let mut rest = file.take(size.into());
+        loop {
+            let mut data = Vec::new();
+            if (&mut rest).take(PART).read_to_end(&mut data)? == 0 {
+                return Ok(());
+            }
+            let part = FromServer::ReleasePart { data };
+            c.sender.send(&mut &c.stream, &part)?;
+        }
     }
 
     /// Asks a computer to pick up, and waits for it.

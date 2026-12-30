@@ -1,4 +1,4 @@
-use crate::PeerKey;
+use crate::{PeerKey, Version};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::SocketAddr;
@@ -80,6 +80,45 @@ impl fmt::Display for ServerAddress {
     }
 }
 
+/// A name that a computer has at its server instead of its ID, such as `front-desk`. It starts with
+/// a letter, so it is never taken for an ID or an address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Alias(String);
+
+impl Alias {
+    /// Capitals count as small letters.
+    pub fn parse(text: &str) -> Option<Self> {
+        let name = text.trim().to_ascii_lowercase();
+        let fits = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        let whole = (3..=32).contains(&name.len())
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && !name.ends_with('-')
+            && name.bytes().all(fits);
+        whole.then_some(Self(name))
+    }
+}
+
+impl TryFrom<String> for Alias {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or("not an alias")
+    }
+}
+
+impl From<Alias> for String {
+    fn from(alias: Alias) -> Self {
+        alias.0
+    }
+}
+
+impl fmt::Display for Alias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Lets a computer pick up one call. Only the server and that computer ever see it.
 pub type Ticket = [u8; 16];
 
@@ -96,6 +135,15 @@ pub enum ToServer {
     Relay,
     /// First on a line: this computer picks up a call.
     Take { ticket: Ticket },
+    /// On an [`Self::Online`] line: this computer wants to be found by this name too, instead of
+    /// the one it had. `None` gives the name back.
+    SetAlias { alias: Option<Alias> },
+    /// As [`Self::Call`], by name.
+    CallAlias { alias: Alias },
+    /// First on a line: is there a newer Bloodshare?
+    AskRelease,
+    /// After [`FromServer::Release`]: send it.
+    GetRelease,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,6 +167,16 @@ pub enum FromServer {
     /// The last word of the server on this line. What follows is the other computer, and the
     /// server cannot read it.
     Joined,
+    /// Answers `SetAlias`. `false` when another computer has that name.
+    AliasSet(bool),
+    /// Answers `AskRelease`. Who made it is seen from its signature, not from this server.
+    Release {
+        version: Version,
+        size: u32,
+    },
+    ReleasePart {
+        data: Vec<u8>,
+    },
 }
 
 #[cfg(test)]
@@ -157,5 +215,24 @@ mod tests {
             assert_eq!(ServerAddress::parse(wrong), None, "{wrong}");
         }
         assert_eq!(PeerKey::from_hex(&"é".repeat(32)), None);
+    }
+
+    #[test]
+    fn an_alias_is_never_an_id_or_an_address() {
+        assert_eq!(Alias::parse(" Front-Desk2 ").unwrap().0, "front-desk2");
+        for wrong in [
+            "",
+            "ab",
+            "123456789",
+            "1st",
+            "a.b.c",
+            "a b c",
+            "abc-",
+            "é12",
+        ] {
+            assert_eq!(Alias::parse(wrong), None, "{wrong}");
+        }
+        let sent = postcard::to_stdvec("No Alias!").unwrap();
+        assert!(postcard::from_bytes::<Alias>(&sent).is_err());
     }
 }

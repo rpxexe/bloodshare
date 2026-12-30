@@ -1,18 +1,29 @@
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
 };
 use windows::core::Result;
 
 /// Encrypts `data` so that only this Windows user on this computer can read it.
 pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
+    protect_with(data, CRYPTPROTECT_UI_FORBIDDEN)
+}
+
+/// Encrypts `data` so that it is of use only on this computer. Any program here that can read the
+/// file can read the secret, so the file must be in a folder that is closed to others.
+pub fn protect_for_computer(data: &[u8]) -> Result<Vec<u8>> {
+    protect_with(data, CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE)
+}
+
+fn protect_with(data: &[u8], flags: u32) -> Result<Vec<u8>> {
     convert(data, |from, to| {
         // SAFETY: both point to live values; Windows only reads `from`.
-        unsafe { CryptProtectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to) }
+        unsafe { CryptProtectData(from, None, None, None, None, flags, to) }
     })
 }
 
-/// Undoes [`protect`].
+/// Undoes [`protect`] and [`protect_for_computer`].
 pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
     convert(data, |from, to| {
         // SAFETY: both point to live values; Windows only reads `from`.
@@ -49,5 +60,7 @@ mod tests {
         assert_eq!(unprotect(&hidden).unwrap(), b"a private key");
         *hidden.last_mut().unwrap() ^= 1;
         assert!(unprotect(&hidden).is_err());
+        let hidden = protect_for_computer(b"a private key").unwrap();
+        assert_eq!(unprotect(&hidden).unwrap(), b"a private key");
     }
 }

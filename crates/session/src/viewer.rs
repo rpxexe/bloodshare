@@ -1,11 +1,11 @@
 use crate::files::{self, Files, JOBS, Job, Transfer};
 use crate::line::{tidy, write};
-use crate::link::{Place, find};
+use crate::link::{Place, Who, find};
 use crate::tunnel::{Tunnel, Tunnels, is_about_tunnels};
 use bloodshare_host::{Decoder, Packet, Picture, Recorder, Speaker, save_png, unpack};
 use bloodshare_wire::{
-    DeviceId, Entry, Error, Identity, Message, PATIENCE, PeerKey, Permissions, Purpose,
-    ServerAddress, Until, connect,
+    Entry, Error, Identity, Message, PATIENCE, PeerKey, Permissions, Purpose, ServerAddress, Until,
+    connect,
 };
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ pub enum Target {
     /// In this network.
     Address(SocketAddr),
     /// Anywhere, found by the server.
-    Id(ServerAddress, DeviceId),
+    Server(ServerAddress, Who),
 }
 
 pub enum ViewerEvent {
@@ -61,6 +61,8 @@ pub enum ViewerEvent {
     Privacy(bool),
     /// What computer it is: names and values.
     Information(Vec<(String, String)>),
+    /// The key it shows when it looks at others, if that is another one.
+    OtherKey(PeerKey),
     /// Its network cards, for waking it later.
     Adapters(Vec<[u8; 6]>),
     /// A picture or a recording is on the disk, or not. After a recording failed it is over.
@@ -318,7 +320,7 @@ fn look(
             let opened = connect(&mut Until::patient(&stream), me, Purpose::Session);
             (stream, opened.map_err(words)?)
         }
-        Target::Id(server, id) => match find(server, me, *id, place)? {
+        Target::Server(server, who) => match find(server, me, who, place)? {
             Some(found) => found,
             None => return Ok(()),
         },
@@ -338,7 +340,12 @@ fn look(
         tunnels,
     } = line;
     let to = stream.clone();
-    std::thread::spawn(move || write(&to, sender, messages));
+    std::thread::spawn(move || {
+        write(&to, sender, messages);
+        // The other computer closes the connection, or this one does.
+        std::thread::sleep(Duration::from_secs(1));
+        to.shutdown(Shutdown::Both).ok();
+    });
     let _close = Close(&stream);
     let mut limited = Until(&stream, Instant::now() + ANSWER);
     let permissions = loop {
@@ -414,6 +421,7 @@ fn look(
                     lines.into_iter().map(tidy).collect(),
                 ));
             }
+            Message::OtherKey { key } => events(ViewerEvent::OtherKey(key)),
             Message::Adapters { macs } => events(ViewerEvent::Adapters(macs)),
             // Only the controlled computer opens connections for the other.
             Message::TunnelOpen { .. } => {}
