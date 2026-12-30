@@ -19,7 +19,7 @@ pub struct Packet {
     pub key_frame: bool,
 }
 
-fn start() -> Result<()> {
+pub(crate) fn start() -> Result<()> {
     // SAFETY: each thread may call both as often as it likes. That COM already runs here in
     // another mode is no problem, the codec works in either.
     unsafe {
@@ -32,7 +32,12 @@ fn pair(high: usize, low: usize) -> u64 {
     (high as u64) << 32 | low as u64
 }
 
-fn video_type(subtype: &GUID, width: usize, height: usize, fps: u32) -> Result<IMFMediaType> {
+pub(crate) fn video_type(
+    subtype: &GUID,
+    width: usize,
+    height: usize,
+    fps: u32,
+) -> Result<IMFMediaType> {
     // SAFETY: plain calls on a live object.
     unsafe {
         let t = MFCreateMediaType()?;
@@ -47,7 +52,7 @@ fn video_type(subtype: &GUID, width: usize, height: usize, fps: u32) -> Result<I
 }
 
 /// A sample with room for `size` bytes, of which `parts` fill the first.
-fn sample(size: usize, parts: &[&[u8]]) -> Result<IMFSample> {
+pub(crate) fn sample(size: usize, parts: &[&[u8]]) -> Result<IMFSample> {
     let used: usize = parts.iter().map(|p| p.len()).sum();
     assert!(used <= size && size <= u32::MAX as usize);
     // SAFETY: the buffer holds `size` bytes between `Lock` and `Unlock`, and `used` fits in it.
@@ -113,6 +118,7 @@ fn output(codec: &IMFTransform, at_least: usize) -> Result<Output> {
     }
 }
 
+/// Packs pictures of one size.
 pub struct Encoder {
     codec: IMFTransform,
     settings: ICodecAPI,

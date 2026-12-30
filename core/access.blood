@@ -55,6 +55,15 @@ pub fn Session.accept(mut own: Session, granted: Permissions, now_ms: u64) -> bo
     false
 }
 
+/// The person at this computer may give more or less while the session is open.
+pub fn Session.change(mut own: Session, granted: Permissions) -> bool {
+    if own.phase == Phase.Open {
+        own.permissions = granted
+        return true
+    }
+    false
+}
+
 pub fn Session.refuse(mut own: Session) {
     if own.phase is .Asking(_) { own.phase = .Refused }
 }

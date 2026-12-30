@@ -15,6 +15,18 @@ test "an accepted guest may do only what was granted" {
     assert !s.allows(.WriteClipboard)
 }
 
+test "what is granted can change only while the session is open" {
+    let s = Session.ask(0)
+    assert !s.change(Permissions { files: true })
+    assert s.accept(Permissions { input: true }, 10)
+    assert s.change(Permissions { clipboard: true })
+    assert !s.allows(.Type)
+    assert s.allows(.ReadClipboard)
+    s.end()
+    assert !s.change(Permissions { input: true })
+    assert !s.allows(.Type)
+}
+
 test "a request that waited too long cannot be accepted" {
     let s = Session.ask(1000)
     assert !s.accept(Permissions { input: true }, 61000)

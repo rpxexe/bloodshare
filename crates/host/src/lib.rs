@@ -1,17 +1,31 @@
-//! What Bloodshare does with this computer: takes its picture, packs and unpacks video, and
-//! moves its mouse and keyboard. No windows and no network here.
+//! What Bloodshare does with this computer: takes its picture, packs and unpacks video and
+//! sound, moves its mouse and keyboard, and shares its clipboard. No windows and no network here.
 
 mod capture;
+mod clipboard;
 mod codec;
+mod disk;
 mod input;
 mod keys;
+mod overlay;
+mod picture_file;
+mod record;
 mod secret;
+mod sound;
+mod system;
 
-pub use capture::Screen;
+pub use capture::{Display, Screen, displays};
+pub use clipboard::{Clipboard, MAX_CLIPBOARD};
 pub use codec::{Decoder, Encoder, Packet};
+pub use disk::{drives, move_new, recycle};
 pub use input::Input;
 pub use keys::KeyGrab;
+pub use overlay::{Board, Curtain};
+pub use picture_file::save_png;
+pub use record::Recorder;
 pub use secret::{protect, unprotect};
+pub use sound::{Listener, MAX_SOUND, Speaker, pack, unpack};
+pub use system::{adapters, information, lock, restart, wake};
 
 /// A picture as video codecs take it: brightness for every pixel, then colour for every 2x2
 /// block. BT.709, video range. Rows are packed.

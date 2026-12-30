@@ -1,15 +1,54 @@
 use crate::Picture;
 use std::time::Duration;
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, Result};
 
-/// The main display of this computer. The mouse pointer is not in the picture.
+/// Where a display lies on the desktop, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Display {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// The displays in use, the main one first.
+pub fn displays() -> Result<Vec<Display>> {
+    Ok(outputs()?.into_iter().map(|o| o.2).collect())
+}
+
+fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput, Display)>> {
+    let mut all = Vec::new();
+    // SAFETY: plain calls on live objects. The loops end with the error that says "no more".
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for adapter in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
+            for output in (0..).map_while(|i| adapter.EnumOutputs(i).ok()) {
+                let desc = output.GetDesc()?;
+                if desc.AttachedToDesktop.as_bool() {
+                    let r = desc.DesktopCoordinates;
+                    let display = Display {
+                        left: r.left,
+                        top: r.top,
+                        width: r.right - r.left,
+                        height: r.bottom - r.top,
+                    };
+                    all.push((adapter.clone(), output, display));
+                }
+            }
+        }
+    }
+    // The main display is the one that starts at the origin.
+    all.sort_by_key(|o| (o.2.left, o.2.top) != (0, 0));
+    Ok(all)
+}
+
+/// The picture of one display. The mouse pointer is not in it.
 ///
-/// shortcut: only the first display of the first graphics card, and a display turned on its side
-/// arrives lying down. Upgrade with the choice of monitors in step 5.
+/// shortcut: a display turned on its side arrives lying down. Upgrade when somebody has one.
 pub struct Screen {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -21,13 +60,23 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn open() -> Result<Self> {
+    /// `index` counts as [`displays`] does. The main display when there is none of that number.
+    pub fn open(index: usize) -> Result<Self> {
+        let mut all = outputs()?;
+        if all.is_empty() {
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_NOT_FOUND,
+                "no display is connected",
+            ));
+        }
+        let index = if index < all.len() { index } else { 0 };
+        let (adapter, output, _) = all.swap_remove(index);
         let (mut device, mut context) = (None, None);
         // SAFETY: the out-pointers are valid for the call.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -38,8 +87,6 @@ impl Screen {
             )?;
         }
         let device: ID3D11Device = device.expect("set when the call succeeds");
-        // SAFETY: plain calls on live objects.
-        let output = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.EnumOutputs(0)? };
         Ok(Self {
             device,
             context: context.expect("set when the call succeeds"),

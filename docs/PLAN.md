@@ -52,11 +52,29 @@ do not interoperate.
    brings more kinds of permission. It works while Bloodshare runs and somebody is signed in to
    Windows; the service of step 7 lifts that.
 5. Session tools: clipboard, file manager, chat, several monitors, quality settings, audio.
+   Built 2026-12-30. Mouse and keyboard, clipboard, sound and files are allowed one by one, also
+   while a session is open, and the controlled computer checks each message against that. The
+   clipboard carries text only, and text that a password manager marks as private stays. Files go
+   both ways; a file never takes the place of another, and it
+   has the ending `.part` until it is whole. Only paths on drives can be opened, because Windows
+   would send the person's name and password hash to a network path. Sound goes as IMA ADPCM at
+   384 kbit/s. Four pictures at most are under way, so a slow connection shows fewer pictures
+   rather than old ones. The session protocol is version 3.
 6. More tools: recording, whiteboard, screenshot, system information, TCP tunnels, switch sides,
-   Ctrl+Alt+Del, lock, restart and reconnect, elevation, privacy screen, remote printing,
-   wake on LAN.
-7. Around it: address book, recent sessions, LAN discovery, aliases, command line, service,
-   installer, updates.
+   lock, restart, privacy screen, wake on LAN. *Built.* Whole folders go both ways, and files on
+   the other computer can be renamed, deleted (to its recycle bin) and put in new folders.
+   Recordings have pictures only, no sound. A tunnel listens on this computer only. The privacy
+   screen needs Windows 10 version 2004, and Escape on the keyboard there always opens it. "Let
+   them control" leaves out tunnels and the privacy screen, which are allowed one by one.
+   Whether recording is allowed can only bind an unchanged Bloodshare on the other side.
+   After a restart Bloodshare starts once somebody has signed in there, and the viewer connects
+   again by hand.
+   From here on, messages between computers are only added at the end, and unknown ones are
+   skipped, so that different versions can talk to each other.
+   Moved to step 7, as they need its service: Ctrl+Alt+Del, elevation, and reconnecting before
+   anybody has signed in. Remote printing needs a printer driver and is open.
+7. Around it: address book, recent sessions, LAN discovery, aliases, command line, service with
+   Ctrl+Alt+Del and elevation, installer, updates.
 8. Other systems: Linux and macOS, then Android and iOS.
 
 ## Look

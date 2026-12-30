@@ -9,19 +9,38 @@ pub struct Guest {
     granted: u32
 }
 
+/// Bits of `granted`: 1 mouse and keyboard, 2 clipboard, 4 sound, 8 files, 16 recording, 32 tunnels,
+/// 64 locking and restarting, 128 hiding the screen. Others mean nothing.
+fn from_bits(bits: u32) -> bloodshare_core.access.Permissions {
+    bloodshare_core.access.Permissions { input: bits & 1 != 0, clipboard: bits & 2 != 0, audio: bits & 4 != 0, files: bits & 8 != 0, record: bits & 16 != 0, tunnel: bits & 32 != 0, restart: bits & 64 != 0, privacy: bits & 128 != 0 }
+}
+
+fn to_bits(p: bloodshare_core.access.Permissions) -> u32 {
+    let input: u32 = if p.input { 1 } else { 0 }
+    let clipboard: u32 = if p.clipboard { 2 } else { 0 }
+    let audio: u32 = if p.audio { 4 } else { 0 }
+    let files: u32 = if p.files { 8 } else { 0 }
+    let record: u32 = if p.record { 16 } else { 0 }
+    let tunnel: u32 = if p.tunnel { 32 } else { 0 }
+    let restart: u32 = if p.restart { 64 } else { 0 }
+    let privacy: u32 = if p.privacy { 128 } else { 0 }
+    input + clipboard + audio + files + record + tunnel + restart + privacy
+}
+
 fn from_guest(g: Guest) -> bloodshare_core.access.Session {
-    let input = g.granted & 1 != 0
+    let granted = from_bits(g.granted)
+    granted.view = g.phase == 2
     let phase = match g.phase {
         1 => bloodshare_core.access.Phase.Asking { since_ms: g.since_ms },
         2 => bloodshare_core.access.Phase.Open,
         3 => bloodshare_core.access.Phase.Refused,
         _ => bloodshare_core.access.Phase.Ended,
     }
-    bloodshare_core.access.Session { phase: phase, permissions: bloodshare_core.access.Permissions { view: g.phase == 2, input: input } }
+    bloodshare_core.access.Session { phase: phase, permissions: granted }
 }
 
 fn to_guest(s: bloodshare_core.access.Session) -> Guest {
-    let granted: u32 = if s.permissions.input { 1 } else { 0 }
+    let granted = to_bits(s.permissions)
     match s.phase {
         .Asking(since) => Guest { since_ms: since, phase: 1, granted: 0 },
         .Open => Guest { since_ms: 0, phase: 2, granted: granted },
@@ -33,11 +52,18 @@ fn to_guest(s: bloodshare_core.access.Session) -> Guest {
 @export("bloodshare_ask")
 pub fn ask(now_ms: u64) -> Guest { to_guest(bloodshare_core.access.Session.ask(now_ms)) }
 
-/// Bit 0 of `granted`: mouse and keyboard.
 @export("bloodshare_accept")
 pub fn accept(mut g: Guest, granted: u32, now_ms: u64) -> bool {
     let s = from_guest(g)
-    let ok = s.accept(bloodshare_core.access.Permissions { input: granted & 1 != 0 }, now_ms)
+    let ok = s.accept(from_bits(granted), now_ms)
+    g = to_guest(s)
+    ok
+}
+
+@export("bloodshare_change")
+pub fn change(mut g: Guest, granted: u32) -> bool {
+    let s = from_guest(g)
+    let ok = s.change(from_bits(granted))
     g = to_guest(s)
     ok
 }
@@ -63,12 +89,19 @@ pub fn tick(mut g: Guest, now_ms: u64) {
     g = to_guest(s)
 }
 
-/// 0 is seeing the screen, 1 is using the mouse and keyboard. Anything else is never allowed.
+/// 0 is seeing the screen, 1 using the mouse and keyboard, 2 sharing the clipboard, 3 hearing,
+/// 4 taking and leaving files, 5 tunnels, 6 locking and restarting, 7 hiding the screen. Anything else is never allowed.
 @export("bloodshare_allows")
 pub fn allows(g: Guest, action: u32) -> bool {
     match action {
         0 => from_guest(g).allows(.View),
         1 => from_guest(g).allows(.Type),
+        2 => from_guest(g).allows(.ReadClipboard),
+        3 => from_guest(g).allows(.Hear),
+        4 => from_guest(g).allows(.TakeFile),
+        5 => from_guest(g).allows(.Tunnel),
+        6 => from_guest(g).allows(.Restart),
+        7 => from_guest(g).allows(.Privacy),
         _ => false,
     }
 }

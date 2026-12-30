@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut host = host.join().unwrap();
 
-    let mut screen = Screen::open()?;
+    let mut screen = Screen::open(0)?;
     let mut picture = Picture::default();
     while !screen.next(Duration::from_millis(500), &mut picture)? {}
     let (w, h) = (picture.width, picture.height);

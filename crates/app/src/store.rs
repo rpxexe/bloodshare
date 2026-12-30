@@ -50,8 +50,14 @@ impl Store {
         fs::rename(new, self.folder.join(name))
     }
 
-    fn known(&self) -> io::Result<Vec<(String, String)>> {
-        match fs::read_to_string(self.folder.join("known.txt")) {
+    fn write_pairs(&self, name: &str, pairs: &[(String, String)]) -> io::Result<()> {
+        let text: String = pairs.iter().map(|(a, k)| format!("{a} {k}\n")).collect();
+        self.write(name, text.as_bytes())
+    }
+
+    /// Lines of a computer and what is known of it.
+    fn pairs(&self, name: &str) -> io::Result<Vec<(String, String)>> {
+        match fs::read_to_string(self.folder.join(name)) {
             Ok(text) => Ok(text
                 .lines()
                 .filter_map(|l| l.split_once(' '))
@@ -66,7 +72,7 @@ impl Store {
     /// no spaces.
     pub(crate) fn known_key(&self, computer: &str) -> io::Result<Option<String>> {
         Ok(self
-            .known()?
+            .pairs("known.txt")?
             .into_iter()
             .find(|(a, _)| a == computer)
             .map(|(_, k)| k))
@@ -74,11 +80,33 @@ impl Store {
 
     /// Replaces what was known of `computer`; `None` forgets it.
     pub(crate) fn remember(&self, computer: &str, key: Option<PeerKey>) -> io::Result<()> {
-        let mut known = self.known()?;
+        let mut known = self.pairs("known.txt")?;
         known.retain(|(a, _)| a != computer);
         known.extend(key.map(|k| (computer.to_owned(), k.hex())));
-        let text: String = known.iter().map(|(a, k)| format!("{a} {k}\n")).collect();
-        self.write("known.txt", text.as_bytes())
+        self.write_pairs("known.txt", &known)
+    }
+
+    /// The network cards of `computer`, by which it can be woken.
+    pub(crate) fn adapters(&self, computer: &str) -> io::Result<Vec<[u8; 6]>> {
+        let hex = |t: &str| {
+            let n = u64::from_str_radix(t, 16).ok().filter(|_| t.len() == 12)?;
+            n.to_be_bytes()[2..].try_into().ok()
+        };
+        let all = self.pairs("adapters.txt")?;
+        let of = all.iter().find(|(c, _)| c == computer);
+        Ok(of
+            .map(|(_, macs)| macs.split(' ').filter_map(hex).collect())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn set_adapters(&self, computer: &str, macs: &[[u8; 6]]) -> io::Result<()> {
+        let mut all = self.pairs("adapters.txt")?;
+        all.retain(|(c, _)| c != computer);
+        // Another computer sent them. Nobody has more cards than that.
+        let macs = macs.iter().take(8);
+        let hex = macs.map(|m| m.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        all.push((computer.to_owned(), hex.collect::<Vec<_>>().join(" ")));
+        self.write_pairs("adapters.txt", &all)
     }
 
     /// Where [`Self::access`] is read from, to tell a person.
@@ -133,6 +161,12 @@ mod tests {
         store.remember(a, None).unwrap();
         assert_eq!(store.known_key(a).unwrap(), None);
         assert_eq!(store.known_key(b).unwrap(), Some(key.hex()));
+
+        let macs = [[0, 1, 2, 3, 4, 255], [9; 6]];
+        store.set_adapters(a, &macs).unwrap();
+        store.set_adapters(b, &[]).unwrap();
+        assert_eq!(store.adapters(a).unwrap(), macs);
+        assert_eq!(store.adapters(b).unwrap(), [[0; 6]; 0]);
 
         assert_eq!(store.server().unwrap(), None);
         let server = ServerAddress::parse(&format!("desk#{}", key.hex())).unwrap();

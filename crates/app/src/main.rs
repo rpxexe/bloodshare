@@ -2,17 +2,21 @@
 
 mod access;
 mod store;
+mod tools;
 mod view;
 
-use bloodshare_host::KeyGrab;
+use bloodshare_host::{Clipboard, KeyGrab};
 use bloodshare_session::{Access, Host, HostEvent, Online, Request, Target, Viewer, ViewerEvent};
-use bloodshare_wire::{DeviceId, Identity, Message, PeerKey, Permissions, Secret, ServerAddress};
+use bloodshare_wire::{
+    DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
+};
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{AppSpec, NativeSurface, SecretInput, TextEdit, Tx, Waker};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use store::Store;
+use tools::{Chat, Folder, Guest, Side, Tools};
 
 const PORT: u16 = 47820;
 
@@ -39,7 +43,9 @@ struct State {
     wake: Option<Waker>,
     host: Option<Host>,
     request: Option<Request>,
-    guest: Option<(String, PeerKey)>,
+    guest: Option<Guest>,
+    /// Whether the window has the attention of the person.
+    front: Arc<AtomicBool>,
     /// What was typed: an ID or an address.
     target: TextEdit,
     looking: Option<Looking>,
@@ -96,8 +102,96 @@ struct Looking {
     surface: NativeSurface,
     /// Width and height of the last picture, in the high and low half.
     size: Arc<AtomicU64>,
-    _keys: Option<KeyGrab>,
-    _viewer: Option<Viewer>,
+    displays: u8,
+    display: u8,
+    quality: Quality,
+    sound: bool,
+    side: Side,
+    chat: Chat,
+    folder: Folder,
+    tools: Tools,
+    /// Shown above the picture.
+    news: String,
+    /// Off while the person types something for this computer.
+    keys_go: Arc<AtomicBool>,
+    keys: Option<KeyGrab>,
+    clipboard: Option<Clipboard>,
+    viewer: Option<Viewer>,
+}
+
+impl Looking {
+    fn new(
+        attempt: u64,
+        target: Target,
+        out: mpsc::Sender<Message>,
+        surface: NativeSurface,
+        size: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            attempt,
+            target,
+            key: None,
+            open: None,
+            asking: false,
+            password_opens: None,
+            password: SecretInput::default(),
+            code: TextEdit::default(),
+            answer: String::new(),
+            out,
+            surface,
+            size,
+            displays: 1,
+            display: 0,
+            quality: Quality::default(),
+            sound: true,
+            side: Side::None,
+            chat: Chat::default(),
+            folder: Folder::default(),
+            tools: Tools::default(),
+            news: String::new(),
+            keys_go: Arc::new(AtomicBool::new(true)),
+            keys: None,
+            clipboard: None,
+            viewer: None,
+        }
+    }
+
+    /// Shares the keyboard and the clipboard as far as the other computer allows it.
+    fn allow(&mut self, permissions: Permissions, front: &Arc<AtomicBool>) {
+        self.open = Some(permissions);
+        if !permissions.record && self.tools.recording {
+            self.record();
+        }
+        if !permissions.input {
+            self.tools.drawing = false;
+            self.keys = None;
+        } else if self.keys.is_none() {
+            let out = self.out.clone();
+            let grab = KeyGrab::start(self.keys_go.clone(), move |scan_code, extended, down| {
+                out.send(Message::Key {
+                    scan_code,
+                    extended,
+                    down,
+                })
+                .ok();
+            });
+            match grab {
+                Ok(k) => self.keys = Some(k),
+                Err(e) => self.news = format!("The keyboard cannot be shared: {e}"),
+            }
+        }
+        if !permissions.clipboard {
+            self.clipboard = None;
+        } else if self.clipboard.is_none() {
+            let (front, out) = (front.clone(), self.out.clone());
+            self.clipboard = Some(Clipboard::start(
+                move || front.load(Ordering::Relaxed),
+                move |text| {
+                    out.send(Message::Clipboard { text }).ok();
+                },
+            ));
+        }
+    }
 }
 
 fn init() -> State {
@@ -180,6 +274,7 @@ impl State {
             host: None,
             request: None,
             guest: None,
+            front: Arc::default(),
             target: TextEdit::default(),
             looking: None,
             attempts: 0,
@@ -189,21 +284,45 @@ impl State {
     }
 
     fn connect(&mut self) {
+        if let Some(target) = self.typed_target() {
+            self.connect_to(target, None);
+        }
+    }
+
+    /// Says what is wrong when there is none.
+    fn typed_target(&mut self) -> Option<Target> {
         let typed = &self.target.text;
-        let target = match (address(typed), DeviceId::parse(typed), &self.server) {
-            (Some(a), ..) => Target::Address(a),
-            (_, Some(id), Some(server)) => Target::Id(server.address.clone(), id),
+        match (address(typed), DeviceId::parse(typed), &self.server) {
+            (Some(a), ..) => return Some(Target::Address(a)),
+            (_, Some(id), Some(server)) => return Some(Target::Id(server.address.clone(), id)),
             (_, Some(_), None) => {
                 self.notice = "To connect by ID, set a server first.".into();
-                return;
             }
             _ => {
                 self.notice =
                     "Type an ID of nine digits, or an address such as 192.168.1.20.".into();
-                return;
             }
+        }
+        None
+    }
+
+    /// Wakes the computer that was typed, if a session with it told how.
+    fn wake_up(&mut self) {
+        let (Some(target), Some(own)) = (self.typed_target(), &self.own) else {
+            return;
         };
-        self.connect_to(target);
+        self.notice = match own.store.adapters(&file_name(&target)) {
+            Ok(macs) if macs.is_empty() => {
+                "That is not known for this computer. Connect to it once while it is awake.".into()
+            }
+            Ok(macs) => match macs.into_iter().try_for_each(bloodshare_host::wake) {
+                Ok(()) => "Called it. Waking works only within one network, and may take a \
+                           minute."
+                    .into(),
+                Err(e) => format!("It cannot be called: {e}"),
+            },
+            Err(e) => format!("The list of network cards cannot be read: {e}"),
+        };
     }
 
     fn save_server(&mut self) {
@@ -239,12 +358,13 @@ impl State {
         });
     }
 
-    fn connect_to(&mut self, target: Target) {
+    /// With `expected`, only a computer with that key will do.
+    fn connect_to(&mut self, target: Target, expected: Option<PeerKey>) {
         let (Some(own), Some(wake)) = (&self.own, &self.wake) else {
             return;
         };
         let known = match own.store.known_key(&file_name(&target)) {
-            Ok(k) => k,
+            Ok(k) => expected.map(|k| k.hex()).or(k),
             Err(e) => {
                 self.notice = format!("The list of known computers cannot be read: {e}");
                 return;
@@ -256,6 +376,13 @@ impl State {
         let attempt = self.attempts;
         let surface = NativeSurface::new();
         surface.set_waker(wake.clone());
+        // The first picture of all takes the graphics card seconds to get ready for. This black one
+        // is shown while the other side answers, so that the real one comes without delay.
+        let black = [vec![16; 4], vec![128; 2]];
+        let color = ColorInfo::default();
+        surface
+            .push_bytes(ByteFrame::new(2, 2, Format::Nv12Video, color, black), 1)
+            .ok();
         let size = Arc::new(AtomicU64::new(0));
 
         let (send, wake_trust) = (self.events.0.clone(), wake.clone());
@@ -276,7 +403,7 @@ impl State {
         };
         let (send, wake) = (self.events.0.clone(), wake.clone());
         let (to, shape) = (surface.clone(), size.clone());
-        let count = AtomicU64::new(0);
+        let count = AtomicU64::new(1);
         let events = move |e| {
             let ViewerEvent::Picture(p) = e else {
                 send.send(Event::Viewer(attempt, e)).ok();
@@ -297,22 +424,10 @@ impl State {
             trust,
             events,
         );
-        self.looking = Some(Looking {
-            attempt,
-            target,
-            key: None,
-            open: None,
-            asking: false,
-            password_opens: None,
-            password: SecretInput::default(),
-            code: TextEdit::default(),
-            answer: String::new(),
-            out: viewer.sender().expect("a new viewer takes messages"),
-            surface,
-            size,
-            _keys: None,
-            _viewer: Some(viewer),
-        });
+        let out = viewer.sender().expect("a new viewer takes messages");
+        let mut looking = Looking::new(attempt, target, out, surface, size);
+        looking.viewer = Some(viewer);
+        self.looking = Some(looking);
     }
 
     /// Goes on with the new key, after the person was told what it can mean.
@@ -321,7 +436,7 @@ impl State {
             return;
         };
         match own.store.remember(&file_name(&target), Some(key)) {
-            Ok(()) => self.connect_to(target),
+            Ok(()) => self.connect_to(target, None),
             Err(e) => self.notice = format!("The new key cannot be saved: {e}"),
         }
     }
@@ -336,7 +451,32 @@ impl State {
         match event {
             Event::Host(HostEvent::Asked(r)) => self.request = Some(r),
             Event::Host(HostEvent::Withdrawn) => self.request = None,
-            Event::Host(HostEvent::Opened { key, name }) => self.guest = Some((name, key)),
+            Event::Host(HostEvent::Opened {
+                key,
+                name,
+                permissions,
+                address,
+            }) => {
+                self.guest = Some(Guest {
+                    key,
+                    name,
+                    permissions,
+                    address,
+                    offers: None,
+                    chat: Chat::default(),
+                });
+            }
+            Event::Host(HostEvent::Chat(text)) => {
+                if let Some(g) = &mut self.guest {
+                    g.chat.open = true;
+                    g.chat.add(false, text);
+                }
+            }
+            Event::Host(HostEvent::SwitchSides { id }) => {
+                if let Some(g) = &mut self.guest {
+                    g.offers = Some(id);
+                }
+            }
             Event::Host(HostEvent::Closed { problem }) => {
                 self.guest = None;
                 if let Some(p) = problem {
@@ -369,6 +509,7 @@ impl State {
     }
 
     fn hear_viewer(&mut self, attempt: u64, event: ViewerEvent) {
+        let front = self.front.clone();
         let Some(l) = self.current(attempt) else {
             return;
         };
@@ -380,25 +521,9 @@ impl State {
                 l.answer = format!("That did not open it. The next try counts in {wait_s} s.");
             }
             ViewerEvent::Opened(permissions) => {
-                l.open = Some(permissions);
-                let (computer, key, out) = (file_name(&l.target), l.key, l.out.clone());
-                if permissions.input {
-                    let grab = KeyGrab::start(
-                        Arc::new(AtomicBool::new(true)),
-                        move |scan_code, extended, down| {
-                            out.send(Message::Key {
-                                scan_code,
-                                extended,
-                                down,
-                            })
-                            .ok();
-                        },
-                    );
-                    match grab {
-                        Ok(k) => l._keys = Some(k),
-                        Err(e) => self.notice = format!("The keyboard cannot be shared: {e}"),
-                    }
-                }
+                l.allow(permissions, &front);
+                l.out.send(Message::WantSound { on: l.sound }).ok();
+                let (computer, key) = (file_name(&l.target), l.key);
                 let own = self.own.as_ref();
                 let saved = own.map(|o| o.store.remember(&computer, key));
                 if let Some(Err(e)) = saved {
@@ -408,7 +533,54 @@ impl State {
             ViewerEvent::Refused => self.stop("The other computer said no, or nobody answered."),
             ViewerEvent::Ended => self.stop("The other computer ended the session."),
             ViewerEvent::Failed(why) => self.stop(&why),
+            ViewerEvent::Allowed(permissions) => {
+                l.allow(permissions, &front);
+                l.news = "The other computer changed what you may do.".into();
+            }
+            ViewerEvent::Displays(count) => {
+                l.displays = count;
+                if l.display >= count {
+                    l.display = 0;
+                }
+            }
+            ViewerEvent::Chat(text) => {
+                l.side = Side::Chat;
+                l.chat.add(false, text);
+            }
+            ViewerEvent::Clipboard(text) => {
+                if let Some(c) = &l.clipboard {
+                    c.put(text);
+                }
+            }
+            ViewerEvent::Folder {
+                path,
+                entries,
+                problem,
+            } => l.folder.show(path, entries, problem),
+            ViewerEvent::Transfer(t) => {
+                if l.folder.hear(t) {
+                    l.look_into(l.folder.path.clone());
+                }
+            }
             ViewerEvent::Picture(_) => {}
+            ViewerEvent::Notice(text) => l.news = text,
+            ViewerEvent::Privacy(on) => l.tools.hidden = on,
+            ViewerEvent::Information(lines) => l.tools.information = lines,
+            ViewerEvent::Adapters(macs) => {
+                let computer = file_name(&l.target);
+                let saved = self
+                    .own
+                    .as_ref()
+                    .map(|o| o.store.set_adapters(&computer, &macs));
+                if let Some(Err(e)) = saved {
+                    self.notice = format!("How to wake this computer cannot be saved: {e}");
+                }
+            }
+            ViewerEvent::Kept(Ok(path)) => l.news = format!("Saved as {}", path.display()),
+            ViewerEvent::Kept(Err(why)) => {
+                l.tools.recording = false;
+                l.news = format!("It cannot be saved: {why}");
+            }
         }
     }
 
@@ -434,7 +606,7 @@ impl State {
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut heard = false;
     while let Ok(event) = s.events.1.try_recv() {
-        if matches!(event, Event::Host(HostEvent::Asked(_))) {
+        if matches!(event, Event::Host(HostEvent::Asked(_) | HostEvent::Chat(_))) {
             tx.focus_window("main");
         }
         s.hear(event);
