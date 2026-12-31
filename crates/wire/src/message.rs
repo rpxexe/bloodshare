@@ -419,6 +419,30 @@ pub enum Message {
     OtherKey {
         key: PeerKey,
     },
+    /// Either side: a picture was copied, so many bytes as PNG. It goes in parts that the other
+    /// side asks for, so that it does not hold up the screen.
+    ClipboardPicture {
+        size: u32,
+    },
+    AskPicture {
+        from: u32,
+    },
+    PicturePart {
+        from: u32,
+        data: Vec<u8>,
+    },
+    /// Host: files and folders were copied, all of them in `root`. The other paths begin in there,
+    /// and a folder comes before what is in it. The viewer fetches them with `GetFile`.
+    ClipboardFiles {
+        root: String,
+        folders: Vec<String>,
+        files: Vec<(String, u64)>,
+    },
+    /// Viewer: these files and folders of yours can be pasted now. It has left them there with
+    /// `PutFile`, in a folder whose path is `clipboard:\\` and a number.
+    PasteFiles {
+        paths: Vec<String>,
+    },
 }
 
 #[cfg(test)]

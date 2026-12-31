@@ -105,6 +105,11 @@ impl Chat {
         self.said.push((own, text));
     }
 
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> Option<&str> {
+        self.said.last().map(|s| s.1.as_str())
+    }
+
     /// What was typed, unless it is nothing.
     fn take(&mut self) -> Option<String> {
         let text = std::mem::take(&mut self.draft).text.trim().to_owned();
@@ -249,6 +254,20 @@ fn amount(bytes: u64) -> String {
         n /= 1024.0;
     }
     format!("{n:.1} TB")
+}
+
+/// How it goes with files that were copied. Pasting them too early would paste something older.
+pub(crate) fn copied(t: &Transfer) -> String {
+    match &t.state {
+        TransferState::Going => format!(
+            "The copied files are on their way: {} of {}. Paste them when they are there.",
+            amount(t.bytes),
+            amount(t.size)
+        ),
+        TransferState::Done(None) => "The copied files can be pasted there now.".into(),
+        TransferState::Done(Some(_)) => "The copied files can be pasted here now.".into(),
+        TransferState::Failed(why) => format!("The copied files cannot be pasted: {why}"),
+    }
 }
 
 impl Looking {
@@ -431,6 +450,18 @@ impl State {
             h.end_session();
         }
         self.connect_to(target, Some(key));
+    }
+
+    /// The chat with the computer that is looked at for `Side::Chat`, otherwise with the guest.
+    pub(crate) fn open_chat(&mut self, side: Side) {
+        if side == Side::Chat {
+            if let Some(l) = &mut self.looking {
+                l.side = side;
+            }
+        } else if let Some(g) = &mut self.guest {
+            g.chat.open = true;
+            self.go(crate::Place::Gate);
+        }
     }
 
     fn chat_to_guest(&mut self) {

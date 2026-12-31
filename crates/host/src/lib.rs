@@ -20,7 +20,7 @@ mod sound;
 mod system;
 
 pub use capture::{Display, Screen, displays};
-pub use clipboard::{Clipboard, MAX_CLIPBOARD};
+pub use clipboard::{Clipboard, Copied, MAX_CLIPBOARD};
 pub use codec::{Decoder, Encoder, Packet};
 pub use desktop::become_agent;
 pub use disk::{drives, move_new, recycle};
@@ -29,7 +29,8 @@ pub use keys::KeyGrab;
 pub use overlay::{Board, Curtain};
 pub use person::{
     RECYCLE, Started, act_as_person, attach_console, attention, is_at_screen, is_other_account,
-    is_signed_in, recycle_for_person, start_as_admin, start_for_person, tell, wait_for_end_of,
+    is_signed_in, recycle_for_person, start_as_admin, start_for_person, tell, temp_folder,
+    wait_for_end_of,
 };
 pub use picture_file::{load_png, save_png};
 pub use pipe::{Pipe, PipeListener, is_admin};

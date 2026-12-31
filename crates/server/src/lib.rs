@@ -101,7 +101,12 @@ fn same_network(a: IpAddr, b: IpAddr) -> bool {
 
 fn is_private(a: IpAddr) -> bool {
     match a.to_canonical() {
-        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        IpAddr::V4(a) => {
+            // 100.64.0.0/10, where Tailscale has its addresses.
+            let [first, second, ..] = a.octets();
+            let shared = first == 100 && second & 0xC0 == 64;
+            shared || a.is_private() || a.is_loopback() || a.is_link_local()
+        }
         IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
     }
 }
@@ -336,5 +341,18 @@ impl Server {
                 .ok();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computers_of_one_tailscale_network_may_know_their_inner_addresses() {
+        let same = |a: &str, b: &str| same_network(a.parse().unwrap(), b.parse().unwrap());
+        assert!(same("100.64.0.5", "100.100.1.2"));
+        assert!(same("192.168.1.2", "100.64.0.1") && same("8.8.8.8", "8.8.8.8"));
+        assert!(!same("100.63.0.1", "100.128.0.1") && !same("8.8.8.8", "100.64.0.1"));
     }
 }

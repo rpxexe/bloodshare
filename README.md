@@ -3,13 +3,14 @@
 A native remote-desktop app for Windows, with a server you host yourself. See and control another
 computer, end-to-end encrypted, directly in one network or through your server.
 
-**Early version.** Installing it as a service, Ctrl+Alt+Del and updates have not been tried on a
-real computer yet, and neither has a session between two computers. See [the plan](docs/PLAN.md)
-for what is built and what is open.
+**Early version.** Sessions between two computers and installing it as a service have been tried.
+Signing in with the password, administrator prompts, Ctrl+Alt+Del and updates have not. See [the
+plan](docs/PLAN.md) for what is built and what is open.
 
 ## What it does
 
-- Screen, mouse, keyboard, clipboard text and sound, with several monitors
+- Screen, mouse, the whole keyboard and sound, with several monitors
+- Clipboard for text, pictures and files, both ways
 - Files and whole folders both ways, chat, whiteboard, screenshots and recording (without sound)
 - Access by accepting a request, or by an unattended password with optional two-factor codes
 - Permissions one by one, checked on the controlled computer

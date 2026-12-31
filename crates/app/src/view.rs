@@ -70,6 +70,11 @@ pub(crate) fn button(
     fill: Color,
     act: impl Fn(&mut State) + 'static,
 ) -> El {
+    plain_button(key, label, fill).on_press(act)
+}
+
+/// Does nothing yet when it is pressed.
+pub(crate) fn plain_button(key: impl ToString, label: impl Into<String>, fill: Color) -> El {
     let label = label.into();
     let lit = fill == red();
     theme::enamel(el().key(key.to_string()), lit)
@@ -83,7 +88,6 @@ pub(crate) fn button(
         .hover_brightness(1.3)
         .press_brightness(0.8)
         .child(text(label).font(BODY).color(ink()))
-        .on_press(act)
 }
 
 fn scrolled(key: &'static str, page: El) -> El {
@@ -492,6 +496,10 @@ fn session(l: &Looking) -> El {
                 tx.live_only();
             })
             .on_drag(|s: &mut State, d: &mut Drag, tx| {
+                if d.phase == Phase::Down {
+                    // Whoever clicks there types there too, also with the chat open.
+                    tx.blur();
+                }
                 if s.looking.as_ref().is_some_and(|l| l.tools.drawing) {
                     if tx.button() == PointerButton::Primary {
                         s.draw(d.phase == Phase::Down, d.x, d.y, d.w, d.h);
@@ -695,6 +703,19 @@ mod tests {
         rt.state.looking.as_mut().unwrap().side = Side::Chat;
         rt.invalidate();
         rt.frame(0.1);
+    }
+
+    #[test]
+    fn a_message_does_not_open_the_chat_by_itself() {
+        let (mut rt, _heard) = looking(true);
+        rt.state.hear(crate::Event::Viewer(
+            1,
+            bloodshare_session::ViewerEvent::Chat("hello".into()),
+        ));
+        let l = rt.state.looking.as_ref().unwrap();
+        assert!(l.side == Side::None && l.chat.last() == Some("hello"));
+        rt.state.open_chat(Side::Chat);
+        assert!(rt.state.looking.as_ref().unwrap().side == Side::Chat);
     }
 
     #[test]

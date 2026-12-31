@@ -1,3 +1,4 @@
+use crate::clipboard::is_about_clipboard;
 use crate::files::{self, Files, JOBS, Job, Transfer};
 use crate::line::{tidy, write};
 use crate::link::{Place, Who, find};
@@ -46,8 +47,8 @@ pub enum ViewerEvent {
     Displays(u8),
     /// The person there wrote something.
     Chat(String),
-    /// Text that was copied there.
-    Clipboard(String),
+    /// About what was copied there, for [`SharedClipboard::hear`](crate::SharedClipboard::hear).
+    Clipboard(Message),
     /// What is in a folder there. The empty path stands for the drives.
     Folder {
         path: String,
@@ -103,10 +104,11 @@ impl Viewer {
         let (keep, kept) = mpsc::channel();
         let tunnels = Tunnels::new(send.clone());
         let through = tunnels.clone();
-        let told = events.clone();
+        let (told, paste) = (events.clone(), events.clone());
         let files = Files::new(
             send.clone(),
             Box::new(move |t| told(ViewerEvent::Transfer(t))),
+            Box::new(move |m| paste(ViewerEvent::Clipboard(m))),
             None,
         );
         std::thread::spawn(move || files.serve(jobs, || true));
@@ -160,6 +162,13 @@ impl Viewer {
         let id = self.transfers.fetch_add(1, Ordering::Relaxed);
         self.work.send(Job::Leave { id, from, folder }).ok();
         id
+    }
+
+    /// For files that are copied here, so that they can be pasted there. [`Transfer`] carries the
+    /// number [`PASTE`](crate::PASTE) for them, whichever way they go.
+    pub fn offer(&self) -> impl Fn(Vec<PathBuf>) + Send + 'static {
+        let work = self.work.clone();
+        move |files| drop(work.send(Job::Offer(files)))
     }
 
     pub fn cancel(&self, id: u32) {
@@ -403,7 +412,7 @@ fn look(
             Message::Allowed { permissions } => events(ViewerEvent::Allowed(permissions)),
             Message::Displays { count } => events(ViewerEvent::Displays(count)),
             Message::Chat { text } => events(ViewerEvent::Chat(tidy(&text))),
-            Message::Clipboard { text } => events(ViewerEvent::Clipboard(text)),
+            m if is_about_clipboard(&m) => events(ViewerEvent::Clipboard(m)),
             Message::Folder {
                 path,
                 entries,
