@@ -64,11 +64,12 @@ pub(crate) struct Limits(Mutex<Loads>);
 /// One open line. Dropping it frees the place.
 pub(crate) struct Place {
     limits: Arc<Limits>,
-    network: IpAddr,
+    /// `None` until it is known who calls.
+    network: Option<IpAddr>,
 }
 
 /// A home or a server usually has a whole /64 of IPv6, so that counts as one.
-fn network(address: IpAddr) -> IpAddr {
+pub(crate) fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(a) => IpAddr::V6((a.to_bits() >> 64 << 64).into()),
         v4 => v4,
@@ -76,9 +77,25 @@ fn network(address: IpAddr) -> IpAddr {
 }
 
 impl Limits {
-    pub(crate) fn open(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
-        let network = network(address);
+    /// For a line of which it is not known yet who calls.
+    pub(crate) fn open(self: &Arc<Self>) -> Option<Place> {
         let mut all = lock(&self.0);
+        if all.open >= OPEN_IN_ALL {
+            return None;
+        }
+        all.open += 1;
+        Some(Place {
+            limits: self.clone(),
+            network: None,
+        })
+    }
+}
+
+impl Place {
+    /// Counts this line for the network of `address`. `false` when that has too many.
+    pub(crate) fn belongs_to(&mut self, address: IpAddr) -> bool {
+        let network = network(address);
+        let mut all = lock(&self.limits.0);
         if all.networks.len() >= REMEMBERED {
             all.networks.retain(|_, l| {
                 let counts = [&l.ids, &l.downloads];
@@ -88,9 +105,6 @@ impl Limits {
                         .any(|c| c.since.elapsed() < HOUR && c.used > 0)
             });
         }
-        if all.open >= OPEN_IN_ALL {
-            return None;
-        }
         let load = all.networks.entry(network).or_insert_with(|| Load {
             open: 0,
             lines: Count::new(),
@@ -99,23 +113,17 @@ impl Limits {
             downloads: Count::new(),
         });
         if load.open >= OPEN || !load.lines.take(LINES_A_MINUTE, MINUTE) {
-            return None;
+            return false;
         }
         load.open += 1;
-        all.open += 1;
-        Some(Place {
-            limits: self.clone(),
-            network,
-        })
+        self.network = Some(network);
+        true
     }
-}
 
-impl Place {
     fn with(&self, take: impl FnOnce(&mut Load) -> bool) -> bool {
-        lock(&self.limits.0)
-            .networks
-            .get_mut(&self.network)
-            .is_some_and(take)
+        let mut all = lock(&self.limits.0);
+        let load = self.network.and_then(|n| all.networks.get_mut(&n));
+        load.is_some_and(take)
     }
 
     pub(crate) fn may_call(&self) -> bool {
@@ -135,7 +143,7 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut all = lock(&self.limits.0);
         all.open -= 1;
-        if let Some(l) = all.networks.get_mut(&self.network) {
+        if let Some(l) = self.network.and_then(|n| all.networks.get_mut(&n)) {
             l.open -= 1;
         }
     }
@@ -148,7 +156,10 @@ mod tests {
     #[test]
     fn one_network_cannot_take_every_place_and_gets_its_places_back() {
         let limits = Arc::new(Limits::default());
-        let at = |a: &str| limits.open(a.parse().unwrap());
+        let at = |a: &str| {
+            let mut place = limits.open().unwrap();
+            place.belongs_to(a.parse().unwrap()).then_some(place)
+        };
         // Two addresses of one IPv6 network count together.
         let mut held: Vec<_> = (0..OPEN)
             .map(|i| at(&format!("2001:db8::{i:x}")).unwrap())

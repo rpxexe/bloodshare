@@ -50,7 +50,7 @@ impl fmt::Display for DeviceId {
 /// line, and its owner pastes it into the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerAddress {
-    /// Name or address, always with a port.
+    /// Name or address with a port, or `wss://name` for a server at a web host.
     pub host: String,
     pub key: PeerKey,
 }
@@ -61,6 +61,13 @@ impl ServerAddress {
         let key = PeerKey::from_hex(key)?;
         if host.is_empty() || host.contains(char::is_whitespace) {
             return None;
+        }
+        // `ws://` is for a web server in one's own network. The key is checked in any case.
+        if let Some((scheme, name)) = host.split_once("://") {
+            let name = name.trim_end_matches('/');
+            let fits = matches!(scheme, "ws" | "wss") && !name.is_empty() && !name.contains('/');
+            let host = format!("{scheme}://{name}");
+            return fits.then_some(Self { host, key });
         }
         let has_port = host
             .rsplit_once(':')
@@ -197,6 +204,8 @@ mod tests {
             ("desk.example", "desk.example:47821"),
             ("10.0.0.1:99", "10.0.0.1:99"),
             ("[::1]", "[::1]:47821"),
+            ("wss://desk.example/", "wss://desk.example"),
+            ("ws://10.0.0.1:80", "ws://10.0.0.1:80"),
         ] {
             let server = ServerAddress::parse(&format!(" {typed}#{key}\n")).unwrap();
             assert_eq!(
@@ -208,6 +217,9 @@ mod tests {
         for wrong in [
             "desk.example",
             "#0f",
+            &format!("wss://#{key}"),
+            &format!("https://desk.example#{key}"),
+            &format!("wss://desk.example/path#{key}"),
             &format!("#{key}"),
             "a#zz",
             &format!("a b#{key}"),

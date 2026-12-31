@@ -6,6 +6,7 @@ mod message;
 mod release;
 mod server;
 mod until;
+pub mod web;
 
 pub use channel::{
     Error, Identity, MAX_MESSAGE, Opened, PeerKey, Purpose, Receiver, Sender, accept, connect,

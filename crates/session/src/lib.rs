@@ -8,6 +8,7 @@ mod line;
 mod link;
 mod nearby;
 mod rules;
+mod tls;
 mod tunnel;
 mod viewer;
 

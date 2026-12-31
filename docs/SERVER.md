@@ -18,6 +18,33 @@ in place of `YOUR-SERVER`, and paste the line under "Server" in Bloodshare on ev
 - A session through the server uses its traffic twice, in and out: about 5 Mbit/s each way for a
   1366x768 screen that keeps changing, and 9 for 1920x1080.
 
+## On Render, for free
+
+Not tried on Render itself yet. The server speaks WebSocket on the same port as its own protocol, so
+a web host can run it. `Dockerfile` and `render.yaml` are ready for [Render](https://render.com).
+
+1. Make a key: `bloodshare-server --new-key`. Keep a copy in a safe place, and give it to nobody:
+   whoever has it can pose as your server.
+2. At Render, choose New, Blueprint, and this repository. When it asks for `BLOODSHARE_SERVER_KEY`,
+   paste the key.
+3. The log then shows a line `wss://YOUR-NAME.onrender.com#…`. Paste it under "Server" in Bloodshare
+   on every computer. It needs a version later than 0.2.0.
+
+What to know about the free plan:
+
+- It has 750 hours a month for all your services together, enough for one that is always awake.
+- It sleeps after 15 minutes without traffic, and takes about a minute to wake up. A computer that
+  is online keeps it awake. So does an uptime service that asks for `/health` every 10 minutes.
+- It has 5 GB of outgoing traffic a month. A session between two networks goes through the server
+  and takes about 2 GB an hour. Sessions in one network, or by address, take nothing.
+- When hours or traffic run out and there is no card, Render stops the server until next month.
+- The disk is emptied at every start. The key is in the settings, IDs are worked out from it, and
+  computers ask for their names again. Somebody else can take the name of a computer that is
+  offline then. New versions cannot be handed out from there.
+
+At another web host, set `PORT` and `BLOODSHARE_SERVER_KEY`, and give `--proxy-header` the header in
+which the host names the caller. The host must replace that header when a caller sends one.
+
 ## Without a rented server
 
 The server can run on a computer at home that stays on. With [Tailscale](https://tailscale.com) on
