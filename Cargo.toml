@@ -3,9 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
+license = "GPL-3.0-only"
 publish = false
 
 # Rune is pre-release, so it is pinned.
@@ -19,6 +20,7 @@ features = [
     "autohint",
     "cpu-boot",
     "desktop-shell",
+    "icons",
     "json",
     "layer-effects",
     "partial-damage",
@@ -33,6 +35,63 @@ features = [
     "wgsl-compiler",
     "windows-media",
 ]
+
+# Most of the program is Rune, so size is won everywhere but where a frame is made and where the
+# bytes of a session go through. A panic still unwinds: threads that fail must not end the service.
+[profile.release]
+opt-level = "z"
+# "fat" needs more memory than a computer with 8 GB has left.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.rune-layout]
+opt-level = "s"
+
+[profile.release.package.rune-render-core]
+opt-level = "s"
+
+[profile.release.package.rune-runtime-paint]
+opt-level = "s"
+
+[profile.release.package.rune-text]
+opt-level = "s"
+
+[profile.release.package.rune-text-raster]
+opt-level = 3
+
+[profile.release.package.rune-media-surface]
+opt-level = 3
+
+[profile.release.package.bloodlust-art]
+opt-level = 3
+
+[profile.release.package.bloodshare-host]
+opt-level = 3
+
+[profile.release.package.bloodshare-wire]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.snow]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.tungstenite]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "deny"

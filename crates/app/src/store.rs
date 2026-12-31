@@ -30,6 +30,31 @@ pub(crate) struct Contact {
     pub(crate) name: String,
 }
 
+/// How large the window can be drawn, in percent.
+pub(crate) const SIZES: [u16; 8] = [75, 90, 100, 110, 125, 150, 175, 200];
+
+/// How the window looks to this person, in the words of `bloodlust_art`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Looks {
+    pub(crate) theme: String,
+    pub(crate) motion: String,
+    /// One of [`SIZES`].
+    pub(crate) size: u16,
+    /// "Connect" in place of "The Gate", and so on.
+    pub(crate) plain: bool,
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Self {
+            theme: "sanguine".into(),
+            motion: "full".into(),
+            size: 100,
+            plain: false,
+        }
+    }
+}
+
 impl Store {
     pub(crate) fn open() -> Result<Self, Box<dyn Error>> {
         let base = env::var_os("LOCALAPPDATA").ok_or("Windows gave no folder for app data")?;
@@ -224,6 +249,34 @@ impl Store {
         self.write("id.txt", text.as_bytes())
     }
 
+    /// The usual ones where nothing, or nothing that is known, is written.
+    pub(crate) fn looks(&self) -> Looks {
+        let mut looks = Looks::default();
+        for (name, value) in self.pairs("looks.txt").unwrap_or_default() {
+            match name.as_str() {
+                "theme" => looks.theme = value,
+                "motion" => looks.motion = value,
+                "size" => {
+                    let size = value.parse().ok().filter(|z| SIZES.contains(z));
+                    looks.size = size.unwrap_or(looks.size);
+                }
+                "plain" => looks.plain = value == "true",
+                _ => {}
+            }
+        }
+        looks
+    }
+
+    pub(crate) fn set_looks(&self, looks: &Looks) -> io::Result<()> {
+        let pairs = [
+            ("theme", looks.theme.clone()),
+            ("motion", looks.motion.clone()),
+            ("size", looks.size.to_string()),
+            ("plain", looks.plain.to_string()),
+        ];
+        self.write_pairs("looks.txt", &pairs.map(|(n, v)| (n.to_owned(), v)))
+    }
+
     pub(crate) fn contacts(&self) -> io::Result<Vec<Contact>> {
         let read = |(computer, rest): (String, String)| {
             let (last, name) = rest.split_once(' ')?;
@@ -288,6 +341,18 @@ mod tests {
         let list = [contact(a, "Mother's desk"), contact(b, "")];
         store.set_contacts(&list).unwrap();
         assert_eq!(store.contacts().unwrap(), list);
+
+        assert_eq!(store.looks(), Looks::default());
+        let looks = Looks {
+            theme: "carmilla".into(),
+            motion: "calm".into(),
+            size: 125,
+            plain: true,
+        };
+        store.set_looks(&looks).unwrap();
+        assert_eq!(store.looks(), looks);
+        fs::write(folder.join("looks.txt"), "size 9000\nother thing\n").unwrap();
+        assert_eq!(store.looks(), Looks::default());
 
         let mut access = store.access().unwrap();
         access.put(key, "Desk".into(), true);
