@@ -301,13 +301,11 @@ fn setup(s: &mut State, wake: Waker) {
         Ok(list) => s.computers.list = list,
         Err(e) => s.notice = format!("The list of computers cannot be read: {e}"),
     }
-    if let Some(command::Command::Window { target, settings }) =
+    if let Some(command::Command::Window { target, page }) =
         command::parse(std::env::args_os().skip(1))
     {
         s.first = target;
-        if settings {
-            s.page.place = Place::Wards;
-        }
+        s.page.place = page;
     }
     if is_running() {
         let send = s.events.0.clone();
@@ -635,7 +633,11 @@ impl State {
 
     /// Opens the settings in a window that may change them.
     fn become_admin(&mut self) {
-        match start_as_admin(&[command::SETTINGS.as_ref()]) {
+        let page = match self.page.place {
+            Place::Keep => command::SERVER,
+            _ => command::SETTINGS,
+        };
+        match start_as_admin(&[page.as_ref()]) {
             Ok(_) => std::process::exit(0),
             Err(e) => self.notice = e,
         }
