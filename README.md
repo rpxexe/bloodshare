@@ -23,8 +23,10 @@ plan](docs/PLAN.md) for what is built and what is open.
 2. Unpack it, and keep `bloodshare.exe` and `bloodshare_core.dll` in the same folder.
 3. Start `bloodshare.exe`. The programs are not code-signed, so Windows may show a warning.
 
-Computers in one network need no server. For all others, [host the server](docs/SERVER.md) and
-paste its line under "Server" on every computer.
+Every computer then gets an ID from the Bloodshare server, and others reach it by that ID. That
+server is small and free, so it can be used up for the rest of a month. Computers in one network
+also reach each other without it. To use your own, [host it](docs/SERVER.md), remove the server that
+is set under "Server", and paste the line of yours on every computer.
 
 `bloodshare --install` installs it for the whole computer and needs an administrator.
 `bloodshare --help` lists the other commands.
