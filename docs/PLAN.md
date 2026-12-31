@@ -1,6 +1,6 @@
 # Bloodshare
 
-A native remote-desktop app. Original name, look, code and wire protocol. AnyDesk's public
+A native remote-desktop app. Original name, code and wire protocol, and the look of BloodLust. AnyDesk's public
 documentation is the checklist for features only; nothing is taken from its program, and the two
 do not interoperate.
 
@@ -9,7 +9,8 @@ do not interoperate.
 | Part | Written in | Job |
 |---|---|---|
 | `core/` | Blood | Rules and state: sessions, permissions, address book, settings. No network access. |
-| `crates/app/` | Rust, Rune | Windows, pages, session view, and the look: `src/theme.rs`, `art/`, `fonts/` |
+| `crates/app/` | Rust, Rune | Windows, pages, session view |
+| `crates/bloodlust-art/`, `assets/` | Rust, Rune | The look, from BloodLust |
 | `crates/host/` | Rust | Screen capture, video codec, input, clipboard, audio, files, printing, service |
 | `crates/session/` | Rust | One session: the side that is seen, the side that looks, and the link to the rules in `core/` |
 | `crates/wire/` | Rust | Protocol types, encryption, direct and relayed connections |
@@ -111,18 +112,18 @@ do not interoperate.
 
 ## Look
 
-Built 2026-12-30. Mood and layout follow BloodLust, at the owner's wish: a bronze beam as the title
-bar, a menu at the side, one large round piece at the top, framed panes on dark stone. BloodLust is
-under GPL-3.0, so none of its pictures, scripts or code is used. `crates/app/art/make.py` makes all
-pictures.
+Since 2026-12-31 the look is that of BloodLust itself, at the owner's wish: its frame, buttons,
+switches, fields, dialogs, orb, blades, themes and movements. They are in `crates/bloodlust-art` and
+`assets/`, whose README says where they come from and what was changed. BloodLust is under GPL-3.0, so
+Bloodshare is too. Before that, Bloodshare had pictures of its own.
 
-- Ground: dark stone with cracks. Panes `#171215`. Sunk fields `#080607`.
-- Ink: `#EFE6DF`, second line `#B3A5A0`.
-- Red, only for what is live or the one main action: `#A3122A`, and red glass on buttons.
-- Metal: worn bronze, `#5E432A` to `#DDBB84`.
-- Main piece: a round mirror for this computer. It is dark, stirs when somebody asks to come in,
-  and is lit while somebody is in.
-- Own motifs: the pointed arch, the drop, the thorn. Mark: two arches that share one drop.
-- Type: Grenze Gotisch for the name, Alegreya for headings, Alegreya Sans for everything else. All
-  are under the SIL Open Font License.
-- Text meets WCAG AA. Motion stops when the system asks for less of it.
+- The mouse pointer stays that of the system.
+- The orb stands for this computer. It is dark without an ID, rises when somebody asks to come in, and
+  is full while somebody is in. It moves only in a window that has the focus.
+- Files on their way are blades that fill.
+- Five themes, or that of the system. Movement can be full, calm or off, and the size 75 to 200 %.
+  "Plain words" shows the usual names of the pages.
+- Under 720 points the pages are chosen at the foot of the window, and under 900 at the side by their
+  signs alone.
+- The icon of the program is Bloodshare's own.
+- Type: Grenze Gotisch, Alegreya and Alegreya Sans, all under the SIL Open Font License.

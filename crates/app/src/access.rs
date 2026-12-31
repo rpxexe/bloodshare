@@ -1,12 +1,14 @@
 //! The page on who may come in: unattended access, two-factor, and the list of computers.
 
-use crate::theme::{BODY, TITLE, heading};
+use crate::theme::{button, card, heading, look, sign_button};
 use crate::tools::{KINDS, toggles};
-use crate::view::{button, card, field, ink, line, red, secret_field, sunk};
+use crate::view::{key_of, line};
 use crate::{Place, State};
+use bloodlust_art::Sign;
+use bloodlust_art::widgets::{Field, Kind, between, setting, switch};
 use bloodshare_session::{Access, Listed, MIN_PASSWORD, TwoFactor, Unattended};
 use bloodshare_wire::Permissions;
-use rune::{El, SecretInput, TextEdit, row, text};
+use rune::{El, SecretInput, TextEdit, row};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -121,7 +123,7 @@ impl State {
 }
 
 pub(crate) fn page(s: &State) -> El {
-    let mut page = crate::view::page(s).child(text("Who may come in").font(TITLE).color(ink()));
+    let mut page = crate::view::page(s, &look());
     if !s.may_set() {
         return page.child(
             card()
@@ -137,7 +139,7 @@ pub(crate) fn page(s: &State) -> El {
                 .child(row().child(button(
                     "become-admin",
                     "Continue as administrator",
-                    red(),
+                    Kind::Main,
                     State::become_admin,
                 ))),
         );
@@ -171,11 +173,12 @@ fn unattended(s: &State) -> El {
                 "On, for: {}. Whoever has the password gets in without being accepted.",
                 profile(u.permissions)
             )))
-            .child(
-                row()
-                    .gap(12.0)
-                    .child(button("off", "Turn off", sunk(), State::turn_off)),
-            );
+            .child(row().gap(12.0).child(button(
+                "off",
+                "Turn off",
+                Kind::Danger,
+                State::turn_off,
+            )));
     }
     card.child(line(format!(
         "Off. With a password of at least {MIN_PASSWORD} characters, you can open this computer \
@@ -187,15 +190,22 @@ fn unattended(s: &State) -> El {
         }
     )))
     .child(
-        secret_field(&s.page.password, "New password", "New password")
-            .key("password")
-            .on_secret_edit(|s: &mut State| &mut s.page.password),
+        Field::hidden(&look(), "password", &s.page.password, "New password")
+            .placeholder("New password")
+            .sign(Sign::Shield)
+            .el(|input| input.on_secret_edit(|s: &mut State| &mut s.page.password))
+            .w_full(),
     )
     .child(
-        secret_field(&s.page.again, "New password again", "The same again")
-            .key("again")
-            .on_secret_edit(|s: &mut State| &mut s.page.again)
-            .on_submit(|s: &mut State, _| s.turn_on()),
+        Field::hidden(&look(), "again", &s.page.again, "New password again")
+            .placeholder("The same again")
+            .sign(Sign::Shield)
+            .el(|input| {
+                input
+                    .on_secret_edit(|s: &mut State| &mut s.page.again)
+                    .on_submit(|s: &mut State, _| s.turn_on())
+            })
+            .w_full(),
     )
     .child(line(
         "Whoever has it sees the screen. What else may they use?".into(),
@@ -203,7 +213,7 @@ fn unattended(s: &State) -> El {
     .child(toggles("new", s.page.permissions, |s, p| {
         s.page.permissions = p;
     }))
-    .child(row().child(button("on", "Turn on", red(), State::turn_on)))
+    .child(row().child(button("on", "Turn on", Kind::Main, State::turn_on)))
 }
 
 fn two_factor(s: &State, u: &Unattended) -> El {
@@ -214,46 +224,51 @@ fn two_factor(s: &State, u: &Unattended) -> El {
                 "On. The password opens only together with a code from the authenticator app."
                     .into(),
             ))
-            .child(
-                row().child(button("2fa-off", "Turn off the code", sunk(), |s| {
+            .child(row().child(button(
+                "2fa-off",
+                "Turn off the code",
+                Kind::Danger,
+                |s: &mut State| {
                     s.set_two_factor(None);
-                })),
-            );
+                },
+            )));
     }
     let Some(setup) = &s.page.setup else {
         return card
             .child(line(
                 "Off. With it, a stolen password alone does not open this computer.".into(),
             ))
-            .child(row().child(button("2fa-on", "Set up", sunk(), State::start_two_factor)));
+            .child(row().child(button(
+                "2fa-on",
+                "Set up",
+                Kind::Second,
+                State::start_two_factor,
+            )));
     };
     card.child(line(
         "Add an account to your authenticator app by hand, based on time, with this key:".into(),
     ))
-    .child(
-        text(setup.text())
-            .key("2fa-key")
-            .font(BODY)
-            .color(ink())
-            .w_full()
-            .wrap(),
-    )
-    .child(
-        row().child(button("2fa-copy", "Copy the key", sunk(), |_| {}).on_press(
-            |s: &mut State, tx: &mut rune::Tx| {
-                if let Some(t) = &s.page.setup {
-                    tx.copy_secret(t.text(), Duration::from_secs(60));
-                }
-            },
-        )),
-    )
+    .child(key_of(setup.text()).key("2fa-key"))
+    .child(row().child(button(
+        "2fa-copy",
+        "Copy the key",
+        Kind::Plain,
+        |s: &mut State, tx: &mut rune::Tx| {
+            if let Some(t) = &s.page.setup {
+                tx.copy_secret(t.text(), Duration::from_secs(60));
+            }
+        },
+    )))
     .child(line("Then type the code that it shows:".into()))
     .child(
-        field(&s.page.code, "Code to confirm", "Six digits")
-            .key("2fa-code")
-            .w_full()
-            .on_edit(|s: &mut State| &mut s.page.code)
-            .on_submit(|s: &mut State, _| s.confirm_two_factor()),
+        Field::new(&look(), "2fa-code", &s.page.code, "Code to confirm")
+            .placeholder("Six digits")
+            .el(|input| {
+                input
+                    .on_edit(|s: &mut State| &mut s.page.code)
+                    .on_submit(|s: &mut State, _| s.confirm_two_factor())
+            })
+            .w_full(),
     )
     .child(
         row()
@@ -261,43 +276,39 @@ fn two_factor(s: &State, u: &Unattended) -> El {
             .child(button(
                 "2fa-confirm",
                 "Confirm",
-                red(),
+                Kind::Main,
                 State::confirm_two_factor,
             ))
-            .child(button("2fa-cancel", "Cancel", sunk(), |s| {
-                s.page.setup = None
-            })),
+            .child(button(
+                "2fa-cancel",
+                "Cancel",
+                Kind::Plain,
+                |s: &mut State| {
+                    s.page.setup = None;
+                },
+            )),
     )
 }
 
 fn list(s: &State) -> El {
+    let look = &look();
     let only = s.access.only_listed;
     let nobody = !s.access.list.iter().any(|l| !l.blocked);
+    let hint = match (only, nobody) {
+        (true, true) => {
+            "Only computers on the list may connect, and none is allowed, so nobody can."
+        }
+        (true, false) => "Only the computers allowed here may connect.",
+        (false, _) => "Any computer may ask to connect, except the blocked ones.",
+    };
+    let name = "Allow only the list";
+    let turn = switch(look, "only", name, only).on_press(|s: &mut State| {
+        s.change_access(|a| a.only_listed = !a.only_listed);
+    });
     let mut card = card()
         .w_full()
         .child(heading("Computers on the list"))
-        .child(line(
-            match (only, nobody) {
-                (true, true) => {
-                    "Only computers on the list may connect, and none is allowed, so nobody can."
-                }
-                (true, false) => "Only the computers allowed here may connect.",
-                (false, _) => "Any computer may ask to connect, except the blocked ones.",
-            }
-            .into(),
-        ))
-        .child(row().child(button(
-            "only",
-            if only {
-                "Let any computer ask"
-            } else {
-                "Allow only the list"
-            },
-            sunk(),
-            |s| {
-                s.change_access(|a| a.only_listed = !a.only_listed);
-            },
-        )));
+        .child(setting(look, name, hint, turn));
     if s.access.list.is_empty() {
         card = card.child(line(
             "The list is empty. Add a computer while it is connected, or block it when it asks."
@@ -305,29 +316,28 @@ fn list(s: &State) -> El {
         ));
     }
     for l in &s.access.list {
-        card = card.child(entry(l));
+        card = card.child(between(look)).child(entry(l));
     }
     card
 }
 
 fn nearby(s: &State) -> El {
+    let look = &look();
     let hidden = s.access.hidden;
-    let (words, turn) = if hidden {
-        ("Computers in this network do not find this one.", "Show it")
+    let hint = if hidden {
+        "Computers in this network do not find this one."
     } else {
-        (
-            "Computers in this network that search for others see the name of this one. They still \
-             have to ask to come in.",
-            "Hide it",
-        )
+        "Computers in this network that search for others see the name of this one. They still \
+         have to ask to come in."
     };
+    let name = "Show this computer";
+    let turn = switch(look, "hidden", name, !hidden).on_press(|s: &mut State| {
+        s.change_access(|a| a.hidden = !a.hidden);
+    });
     card()
         .w_full()
         .child(heading("In this network"))
-        .child(line(words.into()))
-        .child(row().child(button("hidden", turn, sunk(), |s| {
-            s.change_access(|a| a.hidden = !a.hidden);
-        })))
+        .child(setting(look, name, hint, turn))
 }
 
 fn entry(l: &Listed) -> El {
@@ -341,20 +351,22 @@ fn entry(l: &Listed) -> El {
         .center_y()
         .child(line(format!("{state}: {name}. Key {key}")).w(0.0).grow(1.0))
         .child(
-            button("turn", turn, sunk(), {
+            button("turn", turn, Kind::Plain, {
                 let name = name.clone();
-                move |s| {
+                move |s: &mut State| {
                     s.change_access(|a| a.put(key, name.clone(), !blocked));
                 }
             })
             .label(format!("{turn} {name}")),
         )
-        .child(
-            button("remove", "Remove", sunk(), move |s| {
+        .child(sign_button(
+            "remove",
+            Sign::Trash,
+            format!("Remove {name}"),
+            move |s: &mut State| {
                 s.change_access(|a| a.list.retain(|l| l.key != key));
-            })
-            .label(format!("Remove {name}")),
-        )
+            },
+        ))
 }
 
 #[cfg(test)]

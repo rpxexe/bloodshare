@@ -1,12 +1,21 @@
 //! What can be done in an open session, on either side: permissions, chat, files, displays,
 //! quality and sound.
 
-use crate::theme::{BODY, HEAD};
-use crate::view::{bar, button, card, field, ink, line, panel, red, soft, sunk};
+use crate::theme::{
+    self, BODY, META, NAME, button, card, heading, ink, look, sign_button, small, soft,
+};
+use crate::view::{bar, line};
 use crate::{Looking, PORT, State};
+use bloodlust_art::widgets::{
+    self, Field, Kind, checkbox, chosen_line, crested, scrolling, section,
+};
+use bloodlust_art::{Blade, BladeState, Breadth, Sign, blade, pour, sign};
 use bloodshare_session::{Target, Transfer, TransferState, Tunnel, Who};
 use bloodshare_wire::{DeviceId, Entry, Message, PeerKey, Permissions, Quality};
-use rune::{El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{
+    El, FileDialogOptions, GrowthSpec, IntoPressHandler, Live, ScrollSpec, TextEdit, Tx, col, row,
+    text,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -57,26 +66,26 @@ pub(crate) const KINDS: [(&str, &str, Get, Turn); 8] = [
     ),
 ];
 
-/// A switch for each kind of permission.
+/// A box to tick for each kind of permission.
 pub(crate) fn toggles(
     place: &str,
     now: Permissions,
     change: impl Fn(&mut State, Permissions) + Clone + 'static,
 ) -> El {
+    let look = look();
     row()
         .w_full()
         .flex_wrap()
-        .gap(8.0)
+        .gaps(0.0, 22.0)
         .children(KINDS.map(|(key, words, get, turn)| {
             let change = change.clone();
-            let fill = if get(now) { red() } else { sunk() };
-            button(format!("{place}-{key}"), words, fill, move |s| {
-                let mut p = now;
-                turn(&mut p);
-                change(s, p);
-            })
-            .role("checkbox")
-            .checked(get(now))
+            checkbox(&look, &format!("{place}-{key}"), words, get(now)).on_press(
+                move |s: &mut State| {
+                    let mut p = now;
+                    turn(&mut p);
+                    change(s, p);
+                },
+            )
         }))
 }
 
@@ -155,7 +164,8 @@ pub(crate) struct Folder {
     problem: Option<String>,
     /// The path that was asked for and has not come yet.
     waiting: Option<String>,
-    transfers: Vec<(String, Transfer)>,
+    /// With how much of each is there, from 0 to 1.
+    transfers: Vec<(String, Transfer, Live<f32>)>,
     /// The entry whose buttons are shown.
     chosen: Option<String>,
     /// The next click on "Delete" does it.
@@ -192,9 +202,16 @@ impl Folder {
 
     /// `true` when a file arrived there, so that the folder shows something old.
     pub(crate) fn hear(&mut self, news: Transfer) -> bool {
-        let Some((_, t)) = self.transfers.iter_mut().find(|(_, t)| t.id == news.id) else {
+        let Some((_, t, share)) = self.transfers.iter_mut().find(|t| t.1.id == news.id) else {
             return false;
         };
+        let now = match &news.state {
+            TransferState::Done(_) => 1.0,
+            _ if news.size == 0 => 0.0,
+            _ => (news.bytes as f64 / news.size as f64).min(1.0) as f32,
+        };
+        // As long as the blade is on the screen, more or less.
+        pour(share, now, (now - share.get()) * 300.0);
         *t = news;
         t.state == TransferState::Done(None)
     }
@@ -213,7 +230,12 @@ impl Folder {
             size,
             state,
         };
-        self.transfers.push((name, transfer));
+        self.transfers.push((name, transfer, Live::new(0.0)));
+    }
+
+    pub(crate) fn is_moving(&self) -> bool {
+        let going = |t: &Transfer| t.state == TransferState::Going;
+        self.transfers.iter().any(|t| going(&t.1))
     }
 }
 
@@ -491,19 +513,30 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(who.font(BODY).color(ink()).w(0.0).grow(1.0).wrap())
+        .child(who.font(NAME).color(ink()).w(0.0).grow(1.0).wrap())
         .children((s.may_set() && !s.access.is_listed(*key)).then(|| {
-            button("list-guest", "Add to list", sunk(), |s| {
-                if let Some((key, name)) = s.guest.as_ref().map(|g| (g.key, g.name.clone())) {
-                    s.change_access(|a| a.put(key, name, false));
-                }
-            })
+            small(
+                "list-guest",
+                Sign::Plus,
+                "Add to list",
+                false,
+                |s: &mut State| {
+                    if let Some((key, name)) = s.guest.as_ref().map(|g| (g.key, g.name.clone())) {
+                        s.change_access(|a| a.put(key, name, false));
+                    }
+                },
+            )
         }))
-        .child(button("end-guest", "End session", sunk(), |s| {
-            if let Some(h) = &s.desk {
-                h.end_session();
-            }
-        }));
+        .child(button(
+            "end-guest",
+            "End session",
+            Kind::Danger,
+            |s: &mut State| {
+                if let Some(h) = &s.desk {
+                    h.end_session();
+                }
+            },
+        ));
     let second = row()
         .w_full()
         .gap(12.0)
@@ -518,11 +551,17 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
             .w(0.0)
             .grow(1.0),
         )
-        .child(button("guest-chat", "Chat", sunk(), |s| {
-            if let Some(g) = &mut s.guest {
-                g.chat.open = !g.chat.open;
-            }
-        }));
+        .child(small(
+            "guest-chat",
+            Sign::Scroll,
+            "Chat",
+            g.chat.open,
+            |s: &mut State| {
+                if let Some(g) = &mut s.guest {
+                    g.chat.open = !g.chat.open;
+                }
+            },
+        ));
     let offer = g.offers.is_some().then(|| {
         row()
             .w_full()
@@ -533,7 +572,7 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
                     .w(0.0)
                     .grow(1.0),
             )
-            .child(button("no-switch", "No", sunk(), |s| {
+            .child(button("no-switch", "No", Kind::Plain, |s: &mut State| {
                 if let Some(g) = &mut s.guest {
                     g.offers = None;
                 }
@@ -541,51 +580,91 @@ pub(crate) fn guest_bar(s: &State, g: &Guest) -> El {
             .child(button(
                 "switch-now",
                 "Look at theirs",
-                red(),
+                Kind::Second,
                 State::look_back,
             ))
     });
-    // Dark, so that the red of what is allowed stands out.
+    let theme = look().theme;
     col()
         .w_full()
         .px(16.0)
         .py(8.0)
         .gap(8.0)
-        .fill(panel())
-        .border(1.0, red())
+        .shrink_by(0.0)
+        .fill(theme.vault)
+        .border(1.0, theme.blood)
         .child(first)
         .children(offer)
         .child(second)
+}
+
+/// A field whose words are for this computer. Else the keys would go to the other one.
+fn own_field<'a>(
+    look: &'a bloodlust_art::Look,
+    key: &str,
+    edit: &TextEdit,
+    label: &str,
+    get: impl for<'b> Fn(&'b mut Looking) -> &'b mut TextEdit + 'static,
+    done: impl Fn(&mut State) + 'static,
+) -> (Field<'a>, impl FnOnce(El) -> El) {
+    let hang = move |input: El| {
+        input
+            .on_edit_opt(move |s: &mut State| s.looking.as_mut().map(&get))
+            .on_focus_change(|s: &mut State, here, _| own_keys(s, here))
+            .on_submit(move |s: &mut State, _| done(s))
+    };
+    (Field::new(look, key, edit, label), hang)
 }
 
 pub(crate) fn guest_chat(g: &Guest) -> El {
     card()
         .key("guest-chat-card")
         .w_full()
-        .child(
-            text(format!("Chat with {}", g.name))
-                .font(HEAD)
-                .color(ink()),
-        )
+        .child(heading(format!("Chat with {}", g.name)))
         .child(g.chat.lines().max_h(200.0))
         .child(
-            field(&g.chat.draft, "Message to the guest", "Write something")
-                .key("guest-draft")
-                .w_full()
-                .on_edit_opt(|s: &mut State| s.guest.as_mut().map(|g| &mut g.chat.draft))
-                .on_submit(|s: &mut State, _| s.chat_to_guest()),
+            Field::new(
+                &look(),
+                "guest-draft",
+                &g.chat.draft,
+                "Message to the guest",
+            )
+            .placeholder("Write something")
+            .el(|input| {
+                input
+                    .on_edit_opt(|s: &mut State| s.guest.as_mut().map(|g| &mut g.chat.draft))
+                    .on_submit(|s: &mut State, _| s.chat_to_guest())
+            })
+            .w_full(),
         )
+}
+
+/// Something to press in the bar over the picture: only its sign where there is little room.
+fn tool<M>(
+    key: &str,
+    own: Sign,
+    words: impl Into<String>,
+    on: bool,
+    act: impl IntoPressHandler<M>,
+) -> El {
+    let look = look();
+    if look.breadth() == Breadth::Wide {
+        return small(key, own, words, on, act);
+    }
+    widgets::Button::sign(&look, key, own, words)
+        .on(on)
+        .on_press(act)
 }
 
 /// Above the picture of the other computer.
 pub(crate) fn session_bar(l: &Looking, what: String) -> El {
     let may = l.open.unwrap_or(Permissions::LOOK);
-    let side = |key, words, side: Side| {
-        let fill = if l.side == side { red() } else { sunk() };
-        button(
+    let side = |key, own, words, side: Side| {
+        tool(
             key,
+            own,
             words,
-            fill,
+            l.side == side,
             on(move |l| {
                 l.side = if l.side == side { Side::None } else { side };
                 l.keys_go.store(true, Ordering::Relaxed);
@@ -600,10 +679,10 @@ pub(crate) fn session_bar(l: &Looking, what: String) -> El {
         Quality::Balanced => "Balanced",
         Quality::Sharp => "Sharp",
     };
-    bar(panel())
+    bar()
         .child(
             text(what)
-                .font(BODY)
+                .font(NAME)
                 .color(ink())
                 .w(0.0)
                 .grow(1.0)
@@ -616,12 +695,13 @@ pub(crate) fn session_bar(l: &Looking, what: String) -> El {
                 let index = l.display;
                 l.out.send(Message::ShowDisplay { index }).ok();
             };
-            button("display", words, sunk(), on(next))
+            tool("display", Sign::Windows, words, false, on(next))
         }))
-        .child(button(
+        .child(tool(
             "quality",
+            Sign::Eye,
             format!("Picture: {quality}"),
-            sunk(),
+            false,
             on(|l| {
                 l.quality = match l.quality {
                     Quality::Fast => Quality::Balanced,
@@ -634,52 +714,61 @@ pub(crate) fn session_bar(l: &Looking, what: String) -> El {
         ))
         .children(may.sound.then(|| {
             let words = if l.sound { "Sound on" } else { "Sound off" };
-            button(
+            tool(
                 "sound",
+                Sign::Music,
                 words,
-                sunk(),
+                l.sound,
                 on(|l| {
                     l.sound = !l.sound;
                     l.out.send(Message::WantSound { on: l.sound }).ok();
                 }),
             )
         }))
-        .children(may.files.then(|| side("files", "Files", Side::Files)))
-        .child(side("tools", "Tools", Side::Tools))
-        .child(side("chat", "Chat", Side::Chat))
-        .child(button("leave", "End session", red(), |s| s.looking = None))
+        .children(
+            may.files
+                .then(|| side("files", Sign::Folder, "Files", Side::Files)),
+        )
+        .child(side("tools", Sign::Sanctum, "Tools", Side::Tools))
+        .child(side("chat", Sign::Scroll, "Chat", Side::Chat))
+        .child(button(
+            "leave",
+            "End session",
+            Kind::Danger,
+            |s: &mut State| s.looking = None,
+        ))
 }
 
 /// Beside the picture.
 pub(crate) fn panel_of(l: &Looking) -> El {
+    let look = look();
     let all = col()
         .key("side")
-        .w(320.0)
+        .w(340.0)
         .h_full()
-        .padding(16.0)
+        .shrink_by(0.0)
+        .px(26.0)
+        .py(28.0)
         .gap(12.0)
-        .fill(panel());
+        .fill(look.theme.vault);
+    let all = crested(&look, all);
     if l.side == Side::Files {
         return files(l, all);
     }
     if l.side == Side::Tools {
         return tools(l, all);
     }
-    all.child(text("Chat").font(HEAD).color(ink()))
+    let (field, hang) = own_field(
+        &look,
+        "draft",
+        &l.chat.draft,
+        "Message to the other computer",
+        |l| &mut l.chat.draft,
+        State::chat_to_host,
+    );
+    all.child(heading("Chat"))
         .child(l.chat.lines().h(0.0).grow(1.0))
-        .child(
-            field(
-                &l.chat.draft,
-                "Message to the other computer",
-                "Write something",
-            )
-            .key("draft")
-            .w_full()
-            .on_edit_opt(|s: &mut State| s.looking.as_mut().map(|l| &mut l.chat.draft))
-            // Otherwise the keys would go to the other computer.
-            .on_focus_change(|s: &mut State, here, _| own_keys(s, here))
-            .on_submit(|s: &mut State, _| s.chat_to_host()),
-        )
+        .child(field.placeholder("Write something").el(hang).w_full())
 }
 
 /// Keys that are typed into a field here must not go to the other computer.
@@ -690,68 +779,76 @@ fn own_keys(s: &mut State, here: bool) {
 }
 
 fn tools(l: &Looking, all: El) -> El {
+    let look = &look();
     let may = l.open.unwrap_or(Permissions::LOOK);
     let t = &l.tools;
-    let lit = |on: bool| if on { red() } else { sunk() };
     let group = || row().w_full().flex_wrap().gap(8.0);
-    let send = |key: &str, words: &str, message: Message| {
+    let part = |words| section(look, words, None);
+    let send = |key: &str, own: Sign, words: &str, message: Message| {
         let act = move |l: &mut Looking| {
             l.out.send(message.clone()).ok();
         };
-        button(key, words, sunk(), on(act))
+        small(key, own, words, false, on(act))
     };
-    let mut page = col()
-        .key("tools-page")
-        .w_full()
-        .h(0.0)
-        .grow(1.0)
-        .gap(12.0)
-        .scroll(ScrollSpec::default());
+    let mut page = scrolling(col().key("tools-page").w_full().h(0.0).grow(1.0).gap(12.0));
     if may.record {
         let words = if t.recording {
             "Stop recording"
         } else {
             "Record"
         };
-        page = page.child(
+        page = page.child(part("Picture")).child(
             group()
-                .child(button(
+                .child(small(
                     "picture",
+                    Sign::Picture,
                     "Save picture",
-                    sunk(),
+                    false,
                     on(Looking::save_picture),
                 ))
-                .child(button(
+                .child(small(
                     "record",
+                    Sign::Film,
                     words,
-                    lit(t.recording),
+                    t.recording,
                     on(Looking::record),
                 )),
         );
     }
     if may.input {
-        let draw = button(
+        let draw = small(
             "draw",
+            Sign::Paint,
             "Draw",
-            lit(t.drawing),
+            t.drawing,
             on(|l| l.tools.drawing = !l.tools.drawing),
         );
         page = page
-            .child(
-                group()
-                    .child(draw)
-                    .child(send("wipe", "Wipe drawing", Message::WipeDrawing)),
-            )
-            .child(group().child(send(
-                "information",
-                "System information",
-                Message::AskInformation,
-            )))
-            .child(group().child(send(
-                "attention",
-                "Press Ctrl+Alt+Del",
-                Message::SecureAttention,
+            .child(part("Whiteboard"))
+            .child(group().child(draw).child(send(
+                "wipe",
+                Sign::Trash,
+                "Wipe drawing",
+                Message::WipeDrawing,
             )));
+    }
+    page = page.child(part("The other computer"));
+    if may.input {
+        page = page.child(
+            group()
+                .child(send(
+                    "information",
+                    Sign::Info,
+                    "System information",
+                    Message::AskInformation,
+                ))
+                .child(send(
+                    "attention",
+                    Sign::Keys,
+                    "Press Ctrl+Alt+Del",
+                    Message::SecureAttention,
+                )),
+        );
     }
     for (name, value) in &t.information {
         page = page.child(line(format!("{name}: {}", breakable(value))));
@@ -763,10 +860,11 @@ fn tools(l: &Looking, all: El) -> El {
         } else {
             "Hide their screen"
         };
-        page = page.child(group().child(button(
+        page = page.child(group().child(small(
             "privacy",
+            Sign::Eye,
             words,
-            lit(on_now),
+            on_now,
             on(move |l| {
                 l.out.send(Message::SetPrivacy { on: !on_now }).ok();
             }),
@@ -777,7 +875,7 @@ fn tools(l: &Looking, all: El) -> El {
             button(
                 "restart",
                 "Really restart",
-                red(),
+                Kind::Danger,
                 on(|l| {
                     l.tools.sure = false;
                     l.tools.restarted = Some(Instant::now());
@@ -785,12 +883,18 @@ fn tools(l: &Looking, all: El) -> El {
                 }),
             )
         } else {
-            button("restart", "Restart", sunk(), on(|l| l.tools.sure = true))
+            small(
+                "restart",
+                Sign::Retry,
+                "Restart",
+                false,
+                on(|l| l.tools.sure = true),
+            )
         };
         page = page
             .child(
                 group()
-                    .child(send("lock", "Lock", Message::Lock))
+                    .child(send("lock", Sign::Shield, "Lock", Message::Lock))
                     .child(restart),
             )
             .child(line(
@@ -799,29 +903,33 @@ fn tools(l: &Looking, all: El) -> El {
                     .into(),
             ));
     }
-    page = page.child(group().child(button(
+    page = page.child(group().child(small(
         "switch",
+        Sign::Sort,
         "Switch sides",
-        sunk(),
+        false,
         State::switch_sides,
     )));
     if may.tunnel {
+        let (field, hang) = own_field(
+            look,
+            "tunnel-to",
+            &t.to,
+            "Where the tunnel leads",
+            |l| &mut l.tools.to,
+            |s| on(Looking::open_tunnel)(s),
+        );
         page = page
+            .child(part("Tunnels"))
             .child(line(
                 "Tunnel to a port that the other computer can reach:".into(),
             ))
-            .child(
-                field(&t.to, "Where the tunnel leads", "localhost:3389")
-                    .key("tunnel-to")
-                    .w_full()
-                    .on_edit_opt(|s: &mut State| s.looking.as_mut().map(|l| &mut l.tools.to))
-                    .on_focus_change(|s: &mut State, here, _| own_keys(s, here))
-                    .on_submit(|s: &mut State, _| on(Looking::open_tunnel)(s)),
-            )
-            .child(group().child(button(
+            .child(field.placeholder("localhost:3389").el(hang).w_full())
+            .child(group().child(small(
                 "open-tunnel",
+                Sign::Wire,
                 "Open tunnel",
-                sunk(),
+                false,
                 on(Looking::open_tunnel),
             )));
         for (i, (to, tunnel)) in t.tunnels.iter().enumerate() {
@@ -836,10 +944,10 @@ fn tools(l: &Looking, all: El) -> El {
                             .w(0.0)
                             .grow(1.0),
                     )
-                    .child(button(
+                    .child(sign_button(
                         "close-tunnel",
-                        "Close",
-                        sunk(),
+                        Sign::Close,
+                        "Close this tunnel",
                         on(move |l| {
                             if i < l.tools.tunnels.len() {
                                 l.tools.tunnels.remove(i);
@@ -849,53 +957,62 @@ fn tools(l: &Looking, all: El) -> El {
             );
         }
     }
-    all.child(text("Tools").font(HEAD).color(ink())).child(page)
+    all.child(heading("Tools")).child(page)
 }
 
 /// What can be done with the chosen entry, or in the folder.
 fn manage(f: &Folder) -> El {
-    let (hint, words) = match &f.chosen {
-        Some(_) => ("New name", "Rename"),
-        None => ("Name of a new folder", "Make folder"),
+    let (hint, words, own) = match &f.chosen {
+        Some(_) => ("New name", "Rename", Sign::Edit),
+        None => ("Name of a new folder", "Make folder", Sign::Plus),
     };
     let mut buttons = row().w_full().flex_wrap().gap(8.0);
     if let Some(name) = &f.chosen {
         let folder = f.entries.iter().any(|e| e.name == *name && e.folder);
         let (get, gone) = (name.clone(), name.clone());
         buttons = buttons
-            .child(button(
+            .child(small(
                 "get",
+                Sign::Download,
                 "Get",
-                sunk(),
+                false,
                 on(move |l| l.take(get.clone(), folder)),
             ))
             .child(if f.sure {
                 button(
                     "delete",
                     "Really delete",
-                    red(),
+                    Kind::Danger,
                     on(move |l| {
                         let path = join(&l.folder.path, &gone);
                         l.change(Message::Delete { path });
                     }),
                 )
             } else {
-                button("delete", "Delete", sunk(), on(|l| l.folder.sure = true))
+                small(
+                    "delete",
+                    Sign::Trash,
+                    "Delete",
+                    false,
+                    on(|l| l.folder.sure = true),
+                )
             });
     }
-    buttons = buttons.child(button("name-it", words, sunk(), on(Looking::name_it)));
+    buttons = buttons.child(small("name-it", own, words, false, on(Looking::name_it)));
+    let look = look();
+    let (field, hang) = own_field(
+        &look,
+        "entry-name",
+        &f.name,
+        hint,
+        |l| &mut l.folder.name,
+        |s| on(Looking::name_it)(s),
+    );
     col()
         .key("manage")
         .w_full()
         .gap(8.0)
-        .child(
-            field(&f.name, hint, hint)
-                .key("entry-name")
-                .w_full()
-                .on_edit_opt(|s: &mut State| s.looking.as_mut().map(|l| &mut l.folder.name))
-                .on_focus_change(|s: &mut State, here, _| own_keys(s, here))
-                .on_submit(|s: &mut State, _| on(Looking::name_it)(s)),
-        )
+        .child(field.placeholder(hint).el(hang).w_full())
         .child(buttons)
 }
 
@@ -925,17 +1042,22 @@ fn files(l: &Looking, all: El) -> El {
                     entry(e, more, f.chosen.as_ref() == Some(&e.name))
                 })),
         );
-    let up = button(
+    let up = small(
         "up",
+        Sign::Up,
         "Up",
-        sunk(),
+        false,
         on(|l| {
             let path = above(&l.folder.path);
             l.look_into(path);
         }),
     );
-    let send =
-        button("send", "Send files", sunk(), |_| {}).on_press(|s: &mut State, tx: &mut Tx| {
+    let send = small(
+        "send",
+        Sign::Document,
+        "Send files",
+        false,
+        |s: &mut State, tx: &mut Tx| {
             let Some(l) = &s.looking else { return };
             // The dialog is a window of this program too, and what is typed there is for here.
             l.keys_go.store(false, Ordering::Relaxed);
@@ -948,13 +1070,15 @@ fn files(l: &Looking, all: El) -> El {
                     Err(e) => l.news = format!("No files can be chosen: {e}"),
                 }
             });
-        });
+        },
+    );
     let mut all = all
         .on_drop_files(|s: &mut State, files, _| {
             if let Some(l) = &mut s.looking {
                 l.leave(files);
             }
         })
+        .child(heading("Files"))
         .child(line(breakable(place)))
         .child(row().gap(12.0).child(up).child(send))
         .children(f.problem.clone().map(line))
@@ -969,10 +1093,10 @@ fn files(l: &Looking, all: El) -> El {
         .key("transfers")
         .w_full()
         .gap(8.0)
-        .max_h(180.0)
+        .max_h(200.0)
         .scroll(ScrollSpec::stick_bottom());
-    for (name, t) in &f.transfers {
-        moving = moving.child(transfer(name, t));
+    for (name, t, share) in &f.transfers {
+        moving = moving.child(transfer(name, t, share));
     }
     all = all.child(moving);
     all
@@ -981,23 +1105,13 @@ fn files(l: &Looking, all: El) -> El {
 /// One line of the list, and with `more` a button that chooses it.
 fn entry(e: &Entry, more: bool, chosen: bool) -> El {
     let name = e.name.clone();
-    let choose = el()
-        .key("more")
-        .role("button")
-        .label(format!("More about {name}"))
-        .focusable(true)
-        .focus_ring(2.0, -2.0, red())
-        .h(28.0)
-        .px(8.0)
-        .center()
-        .radius(4.0)
-        .fill(if chosen { red() } else { sunk() })
-        .child(text("More").font(BODY).color(ink()))
+    let choose = widgets::Button::sign(&look(), "more", Sign::Edit, format!("More about {name}"))
+        .on(chosen)
         .on_press(on(move |l| {
             let same = l.folder.chosen.as_ref() == Some(&name);
             l.folder.choose((!same).then(|| name.clone()));
         }));
-    row()
+    chosen_line(&look(), row(), chosen)
         .key(e.name.clone())
         .w_full()
         .h(36.0)
@@ -1008,31 +1122,35 @@ fn entry(e: &Entry, more: bool, chosen: bool) -> El {
 }
 
 fn open_entry(e: &Entry) -> El {
+    let look = look();
     let (name, folder) = (e.name.clone(), e.folder);
-    let size = if folder {
-        String::new()
+    let (own, size) = if folder {
+        (Sign::Folder, String::new())
     } else {
-        amount(e.size)
+        (Sign::Document, amount(e.size))
     };
+    let color = if folder { ink() } else { soft() };
     row()
         .key("open")
         .role("button")
         .label(name.clone())
         .focusable(true)
         // Inside, as the list cuts off what sticks out.
-        .focus_ring(2.0, -2.0, red())
+        .focus_ring(2.0, -2.0, look.theme.blood_bright)
         .h(36.0)
-        .gap(8.0)
+        .px(8.0)
+        .gap(10.0)
         .center_y()
+        .child(sign(own, 18.0, look.theme.metal[3]))
         .child(
             text(name.clone())
                 .font(BODY)
-                .color(if folder { ink() } else { soft() })
+                .color(color)
                 .w(0.0)
                 .grow(1.0)
                 .max_lines(1),
         )
-        .child(text(size).font(BODY).color(soft()))
+        .child(text(size).font(META).color(soft()))
         .on_press(on(move |l| {
             if folder {
                 l.look_into(join(&l.folder.path, &name));
@@ -1042,35 +1160,55 @@ fn open_entry(e: &Entry) -> El {
         }))
 }
 
-fn transfer(name: &str, t: &Transfer) -> El {
+fn transfer(name: &str, t: &Transfer, share: &Live<f32>) -> El {
+    let look = look();
     let id = t.id;
-    let state = match &t.state {
-        TransferState::Going if t.size == 0 => "Waiting".into(),
-        TransferState::Going => format!("{} of {}", amount(t.bytes), amount(t.size)),
-        TransferState::Done(Some(path)) => {
-            format!("Saved as {}", breakable(&path.to_string_lossy()))
-        }
-        TransferState::Done(None) => "Sent".into(),
-        TransferState::Failed(why) => why.clone(),
+    let (state, words) = match &t.state {
+        TransferState::Going if t.size == 0 => (BladeState::Waiting, "Waiting".into()),
+        TransferState::Going => (
+            BladeState::Running,
+            format!("{} of {}", amount(t.bytes), amount(t.size)),
+        ),
+        TransferState::Done(Some(path)) => (
+            BladeState::Finished,
+            format!("Saved as {}", breakable(&path.to_string_lossy())),
+        ),
+        TransferState::Done(None) => (BladeState::Finished, "Sent".into()),
+        TransferState::Failed(why) => (BladeState::Failed, why.clone()),
     };
-    row()
+    let steel = Blade {
+        state,
+        share,
+        tide: &theme::tide(),
+        measured: true,
+        chosen: false,
+        sign: None,
+    };
+    col()
         .key(format!("transfer-{id}"))
         .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(line(format!("{name}. {state}")).w(0.0).grow(1.0))
-        .children((t.state == TransferState::Going).then(|| {
-            button(
-                format!("stop-{id}"),
-                "Cancel",
-                sunk(),
-                on(move |l| {
-                    if let Some(v) = &l.viewer {
-                        v.cancel(id);
-                    }
-                }),
-            )
-        }))
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(widgets::line(name, NAME, look.theme.title).w(0.0).grow(1.0))
+                .children((t.state == TransferState::Going).then(|| {
+                    sign_button(
+                        format!("stop-{id}"),
+                        Sign::Close,
+                        format!("Cancel {name}"),
+                        on(move |l| {
+                            if let Some(v) = &l.viewer {
+                                v.cancel(id);
+                            }
+                        }),
+                    )
+                })),
+        )
+        .child(blade(&look, &format!("blade-{id}"), name, steel, 20.0))
+        .child(line(words))
 }
 
 #[cfg(test)]

@@ -2,13 +2,18 @@
 //! this network now.
 
 use crate::store::Contact;
-use crate::theme::{BODY, HEAD, seal};
-use crate::view::{button, card, field, ink, line, red, sunk};
+use crate::theme::{META, NAME, SECOND, button, card, heading, look, sign_button, small, turning};
+use crate::view::line;
 use crate::{Event, PORT, State, address};
+use bloodlust_art::widgets::{self, Field, Kind, between, chosen};
+use bloodlust_art::{Sign, Thing, object};
 use bloodshare_session::{Nearby, Target, Who, look_around};
 use bloodshare_wire::{Alias, DeviceId};
-use rune::{El, TextEdit, row, text};
+use rune::{El, TextEdit, col, row};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// From so many computers on there is a field to search them.
+const MANY: usize = 6;
 
 /// How many computers without a name are remembered.
 const RECENT: usize = 10;
@@ -19,6 +24,8 @@ pub(crate) struct Computers {
     /// The computer that is given a name, and the name.
     naming: Option<(String, TextEdit)>,
     searching: bool,
+    /// Only computers with these letters are shown.
+    filter: TextEdit,
     found: Option<Vec<Nearby>>,
 }
 
@@ -146,7 +153,25 @@ fn shown(computer: &str) -> String {
     who
 }
 
+impl Computers {
+    /// Those that the person searches for.
+    fn shown(&self) -> impl Iterator<Item = &Contact> {
+        let wanted = if self.list.len() < MANY {
+            String::new()
+        } else {
+            self.filter.text.trim().to_lowercase()
+        };
+        self.list.iter().filter(move |c| {
+            let place = shown(&c.computer);
+            [&c.name, &c.computer, &place]
+                .iter()
+                .any(|t| t.to_lowercase().contains(&wanted))
+        })
+    }
+}
+
 fn contact(s: &State, c: &Contact) -> El {
+    let look = &look();
     let when = ago(now().saturating_sub(c.last));
     let place = shown(&c.computer);
     let title = if c.name.is_empty() { &place } else { &c.name };
@@ -154,72 +179,88 @@ fn contact(s: &State, c: &Contact) -> El {
     if !c.name.is_empty() {
         about = format!("{place}, {about}");
     }
-    let all = row().key(c.computer.clone()).w_full().gap(12.0).center_y();
+    let all = row()
+        .key(c.computer.clone())
+        .w_full()
+        .h(68.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y();
     if let Some((_, edit)) = s.computers.naming.as_ref().filter(|n| n.0 == c.computer) {
+        let words = "Name for this computer";
         return all
             .child(
-                field(edit, "Name for this computer", "Name for this computer")
-                    .key("name")
+                Field::new(look, "name", edit, words)
+                    .placeholder(words)
+                    .sign(Sign::Edit)
+                    .el(|input| {
+                        input
+                            .on_edit_opt(|s: &mut State| {
+                                s.computers.naming.as_mut().map(|n| &mut n.1)
+                            })
+                            .on_submit(|s: &mut State, _| s.save_name())
+                    })
                     .w(0.0)
-                    .grow(1.0)
-                    .on_edit_opt(|s: &mut State| s.computers.naming.as_mut().map(|n| &mut n.1))
-                    .on_submit(|s: &mut State, _| s.save_name()),
+                    .grow(1.0),
             )
-            .child(button("save-name", "Save", red(), State::save_name))
-            .child(button("no-name", "Cancel", sunk(), |s| {
-                s.computers.naming = None;
-            }));
+            .child(button("no-name", "Cancel", Kind::Plain, |s: &mut State| {
+                s.computers.naming = None
+            }))
+            .child(button("save-name", "Save", Kind::Second, State::save_name));
     }
     let (go, name, gone) = (c.computer.clone(), c.clone(), c.computer.clone());
-    let title_of = title.clone();
-    all.child(seal())
-        .child(
-            text(title.clone())
-                .font(BODY)
-                .color(ink())
-                .max_lines(1)
-                .w(0.0)
-                .grow(1.0),
-        )
-        .child(line(about).w(0.0).grow(1.0))
-        .child(
-            button("go", "Connect", sunk(), move |s| s.go_to(&go))
-                .label(format!("Connect to {title_of}")),
-        )
-        .child(
-            button("name-it", "Rename", sunk(), move |s| {
+    let theme = &look.theme;
+    let words = col()
+        .w(0.0)
+        .grow(1.0)
+        .child(widgets::line(title.clone(), NAME, theme.title).help_when_truncated(title.clone()))
+        .child(widgets::line(about, SECOND, theme.ink_soft));
+    let all = chosen(look, all, false)
+        .child(object(look, Thing::Press, 48.0))
+        .child(words)
+        .child(sign_button(
+            "name-it",
+            Sign::Edit,
+            format!("Rename {title}"),
+            move |s: &mut State| {
                 let edit = TextEdit::new(name.name.clone());
                 s.computers.naming = Some((name.computer.clone(), edit));
-            })
-            .label(format!("Rename {title_of}")),
-        )
-        .child(
-            button("forget", "Remove", sunk(), move |s| {
+            },
+        ))
+        .child(sign_button(
+            "forget",
+            Sign::Trash,
+            format!("Remove {title}"),
+            move |s: &mut State| {
                 s.change_computers(|list| list.retain(|c| c.computer != gone));
+            },
+        ))
+        .child(
+            small("go", Sign::Link, "Connect", false, move |s: &mut State| {
+                s.go_to(&go);
             })
-            .label(format!("Remove {title_of}")),
-        )
+            .label(format!("Connect to {title}")),
+        );
+    look.motion.row(all)
 }
 
 pub(crate) fn computers(s: &State) -> El {
+    let look = &look();
     let c = &s.computers;
-    let words = if c.searching {
-        "Searching"
-    } else {
-        "Search this network"
-    };
-    let mut card = card().w_full().child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(text("Computers").font(HEAD).color(ink()).w(0.0).grow(1.0))
-            .child(button("search", words, sunk(), |s| {
-                if !s.computers.searching {
-                    s.look_for_computers();
-                }
-            })),
-    );
+    let mut card = card()
+        .w_full()
+        .child(heading("Computers"))
+        .child(if c.searching {
+            turning("Searching this network".into())
+        } else {
+            row().child(small(
+                "search",
+                Sign::Search,
+                "Search this network",
+                false,
+                State::look_for_computers,
+            ))
+        });
     if let Some(found) = &c.found {
         if found.is_empty() {
             card = card.child(line("No other computer answered in this network.".into()));
@@ -227,7 +268,7 @@ pub(crate) fn computers(s: &State) -> El {
         for n in found {
             let to = n.address;
             // The key in the answer is only a claim, so it is not taken as the one to expect.
-            let go = button("go", "Connect", red(), move |s| {
+            let go = small("go", Sign::Link, "Connect", true, move |s: &mut State| {
                 s.connect_to(Target::Address(to), None);
             });
             card = card.child(
@@ -250,7 +291,31 @@ pub(crate) fn computers(s: &State) -> El {
             "Computers you connect to are listed here. Give one a name to keep it.".into(),
         ));
     }
-    card.children(c.list.iter().map(|c| contact(s, c)))
+    if c.list.len() >= MANY {
+        card = card.child(
+            Field::new(look, "filter", &c.filter, "Search your computers")
+                .placeholder("Search")
+                .sign(Sign::Search)
+                .clear(|s: &mut State, _| s.computers.filter = TextEdit::default())
+                .el(|input| input.on_edit(|s: &mut State| &mut s.computers.filter))
+                .w_full(),
+        );
+    }
+    let mut rows = col().key("contacts").w_full().growth(look.motion.rows());
+    let mut none = true;
+    for c in c.shown() {
+        none = false;
+        rows = rows.child(contact(s, c));
+    }
+    card.child(between(look))
+        .child(rows)
+        .children(none.then(|| {
+            widgets::line(
+                "None of them is called like that.",
+                META,
+                look.theme.ink_soft,
+            )
+        }))
 }
 
 #[cfg(test)]
@@ -269,6 +334,24 @@ mod tests {
         tidy(&mut list);
         assert_eq!(list.len(), RECENT + 1);
         assert_eq!((list[0].last, &*list[RECENT].name), (20, "Mother"));
+    }
+
+    #[test]
+    fn a_long_list_can_be_searched_by_name_and_by_id() {
+        let mut all = Computers::default();
+        for i in 0..MANY as u64 {
+            all.list.push(Contact {
+                computer: format!("12345678{i}@desk:1"),
+                last: i,
+                name: if i == 2 { "Mother" } else { "" }.into(),
+            });
+        }
+        let mut found = |words: &str| {
+            all.filter = TextEdit::new(words);
+            all.shown().count()
+        };
+        assert_eq!(found(""), MANY);
+        assert_eq!((found("moth"), found("456 783"), found("x")), (1, 1, 0));
     }
 
     #[test]

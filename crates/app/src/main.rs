@@ -117,6 +117,7 @@ struct State {
     attempts: u64,
     changed: Option<(Target, PeerKey)>,
     notice: String,
+    looks: store::Looks,
     /// Shows messages while their chat is out of sight. `None` in tests.
     toast: Option<OverlayHandle<Toast>>,
 }
@@ -295,6 +296,7 @@ fn setup(s: &mut State, wake: Waker) {
         s.address = Err("Off".into());
         return;
     };
+    s.looks = own.store.looks();
     match own.store.contacts() {
         Ok(list) => s.computers.list = list,
         Err(e) => s.notice = format!("The list of computers cannot be read: {e}"),
@@ -406,6 +408,7 @@ impl State {
             attempts: 0,
             changed: None,
             notice,
+            looks: store::Looks::default(),
             toast: None,
         }
     }
@@ -1040,7 +1043,7 @@ fn as_admin(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     }
 }
 
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut heard = false;
     while let Ok(event) = s.events.1.try_recv() {
         if matches!(
@@ -1051,6 +1054,20 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         s.hear(event);
         heard = true;
+    }
+    if heard {
+        // What came moves to its place as if a hand had done it.
+        tx.animated();
+    }
+    let light = s.light();
+    let open = s.looking.as_ref().filter(|l| l.open.is_some());
+    // The orb is out of sight in a session, where only files on their way have blood in them.
+    let moving = match open {
+        Some(l) => l.folder.is_moving(),
+        None => s.page.place == Place::Gate && light != theme::Light::Dark,
+    };
+    if let Some(next) = theme::flow(now, light, moving) {
+        tx.wake_at(next);
     }
     heard
 }
@@ -1065,11 +1082,12 @@ fn main() {
         min_size: Some((680.0, 440.0)),
         setup: Some(setup),
         poll: Some(poll),
-        fonts: theme::FONTS,
+        fonts: &theme::FONTS,
         families: theme::FAMILIES,
-        ..AppSpec::new("Bloodshare", (1040.0, 680.0), init, view::view)
+        ..AppSpec::new("Bloodshare", (1120.0, 740.0), init, view::view)
     };
-    let mut app = rune::App::new(spec).titlebar(rune::Titlebar::new(theme::BEAM));
+    let mut app =
+        rune::App::new(spec).titlebar(rune::Titlebar::new(bloodlust_art::TOP).own_frame(true));
     let toast = toast::add(&mut app);
     app.init(move || State {
         toast: Some(toast),

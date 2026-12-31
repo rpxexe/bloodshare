@@ -16,6 +16,7 @@ plan](docs/PLAN.md) for what is built and what is open.
 - Permissions one by one, checked on the controlled computer
 - TCP tunnels, privacy screen, switching sides, lock, restart and wake on LAN
 - Address book, recent sessions, search in the network and names for computers
+- Five themes, with as much or as little movement as you like
 
 ## Get it
 
@@ -26,7 +27,7 @@ plan](docs/PLAN.md) for what is built and what is open.
 Every computer then gets an ID from the Bloodshare server, and others reach it by that ID. That
 server is small and free, so it can be used up for the rest of a month. Computers in one network
 also reach each other without it. To use your own, [host it](docs/SERVER.md), remove the server that
-is set under "Server", and paste the line of yours on every computer.
+is set under "Server" in The Keep, and paste the line of yours on every computer.
 
 `bloodshare --install` installs it for the whole computer and needs an administrator.
 `bloodshare --help` lists the other commands.
@@ -51,3 +52,10 @@ The program and its library are then in `target/release`. The server alone needs
 - The person at the controlled computer always sees that a session is open and can end it.
 
 Only connect to computers whose owner has agreed to it.
+
+## License
+
+[GPL-3.0](LICENSE). The look comes from [BloodLust](https://github.com/yappologistic/BloodLust), by its
+authors and under the same license; [its folder](crates/bloodlust-art/README.md) says what was changed.
+The fonts Alegreya, Alegreya Sans and Grenze Gotisch are under the SIL Open Font License, whose texts
+are in `assets/fonts`.

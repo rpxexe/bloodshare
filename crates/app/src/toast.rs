@@ -2,9 +2,10 @@
 //! neither the keys nor the place of what the person is doing.
 
 use crate::State;
-use crate::theme::{BODY, HEAD, frame, seal, stone};
+use crate::theme::{self, BODY, HEADING, button};
 use crate::tools::Side;
-use crate::view::{ink, plain_button, red, soft, sunk};
+use bloodlust_art::seal;
+use bloodlust_art::widgets::{Kind, plaque};
 use rune::{
     Align, App, AppHandle, ContentSizing, Cx, El, OverlayHandle, OverlaySpec, ScreenEdge, Tx, col,
     row, text,
@@ -78,31 +79,44 @@ impl Toast {
     }
 }
 
-fn view(t: &Toast, _: &mut Cx<Toast>) -> El {
+fn view(t: &Toast, cx: &mut Cx<Toast>) -> El {
+    theme::set(cx, None);
+    let look = &theme::look();
     let words = col()
         .w(0.0)
         .grow(1.0)
         .gap(2.0)
-        .child(text(t.from.clone()).font(HEAD).color(ink()).max_lines(1))
+        .child(
+            text(t.from.clone())
+                .font(HEADING)
+                .color(look.theme.title)
+                .max_lines(1),
+        )
         .child(
             text(t.words.clone())
                 .font(BODY)
-                .color(soft())
+                .color(look.theme.ink_soft)
                 .w_full()
                 .wrap()
                 .max_lines(4),
         );
-    let close = plain_button("close", "Close", sunk()).on_press(|t: &mut Toast| t.hide());
-    let answer = plain_button("answer", "Answer", red()).on_press(|t: &mut Toast| {
+    let close = button("close", "Close", Kind::Plain, |t: &mut Toast| t.hide());
+    let answer = button("answer", "Answer", Kind::Second, |t: &mut Toast| {
         let side = t.side;
         t.window.update(move |s, _| s.open_chat(side));
         t.window.focus();
         t.hide();
     });
-    let card = frame(col().w_full().padding(16.0).gap(12.0))
+    let card = plaque(look, col().w_full().padding(18.0).gap(12.0))
         .key("message")
         .role("status")
-        .child(row().w_full().gap(14.0).child(seal()).child(words))
+        .child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(seal(look, "seal", 48.0, false))
+                .child(words),
+        )
         .child(
             row()
                 .w_full()
@@ -111,9 +125,6 @@ fn view(t: &Toast, _: &mut Cx<Toast>) -> El {
                 .child(close)
                 .child(answer),
         );
-    // The corners of the frame reach out over it.
-    col()
-        .w_full()
-        .padding(3.0)
-        .child(stone(col().w_full().radius(7.0)).child(card))
+    // The frame reaches out over it.
+    col().w_full().padding(4.0).child(card)
 }
