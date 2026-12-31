@@ -20,6 +20,15 @@ const MAX_TREE: usize = 20_000;
 const MAX_PATHS: usize = 6 * 1024 * 1024;
 /// Transfers that a guest can have at once.
 const MAX_TRANSFERS: usize = 64;
+/// The most that goes along when files are copied. They go at once, so that they are there when
+/// somebody pastes them.
+const MAX_PASTE: u64 = 256 * 1024 * 1024;
+/// Files and folders that are copied together, not counting what is in the folders.
+const MAX_COPIED: usize = 1000;
+/// The number of the transfer of files that were copied.
+pub const PASTE: u32 = (1 << 31) - 1;
+/// Paths in the folder of the controlled computer for files that were copied begin with this.
+const PASTE_ROOT: &str = "clipboard:";
 /// Shown of one folder.
 const MAX_ENTRIES: usize = 5000;
 
@@ -59,6 +68,8 @@ pub(crate) enum Job {
         folder: String,
     },
     Cancel(u32),
+    /// These were copied here.
+    Offer(Vec<PathBuf>),
 }
 
 pub(crate) fn is_about_files(m: &Message) -> bool {
@@ -77,6 +88,8 @@ pub(crate) fn is_about_files(m: &Message) -> bool {
             | Message::MakeFolder { .. }
             | Message::Rename { .. }
             | Message::Delete { .. }
+            | Message::ClipboardFiles { .. }
+            | Message::PasteFiles { .. }
     )
 }
 
@@ -110,6 +123,7 @@ enum Step {
         path: String,
         name: String,
         into: PathBuf,
+        most: u64,
     },
     Put {
         from: PathBuf,
@@ -128,19 +142,23 @@ struct Batch {
     first_problem: String,
     /// The new folder, when it is here.
     place: Option<PathBuf>,
+    /// [`Message::PasteFiles`] for the side that has the files then.
+    paste: Option<Message>,
 }
 
 /// Does away with a file or folder that a guest wants gone.
 pub(crate) type Discard = fn(&Path) -> Result<(), String>;
 
 /// All transfers of one session, on either side.
-pub(crate) struct Files {
+pub(crate) struct Files<'a> {
     tell: mpsc::Sender<Message>,
     news: Box<dyn Fn(Transfer) + Send>,
+    /// Puts files on the clipboard here, with a [`Message::PasteFiles`].
+    paste: Box<dyn Fn(Message) + Send + 'a>,
     outgoing: HashMap<u32, Outgoing>,
     incoming: HashMap<u32, Incoming>,
-    /// Asked for by this side: the name and the folder here.
-    asked: HashMap<u32, (String, PathBuf)>,
+    /// Asked for by this side: the name, the folder here, and the most that may come.
+    asked: HashMap<u32, (String, PathBuf, u64)>,
     /// Folders whose content was asked for: the path there, and the folder here.
     walks: HashMap<u32, (String, PathBuf)>,
     batches: HashMap<u32, Batch>,
@@ -162,15 +180,17 @@ impl Batch {
     }
 }
 
-impl Files {
+impl<'a> Files<'a> {
     pub(crate) fn new(
         tell: mpsc::Sender<Message>,
         news: Box<dyn Fn(Transfer) + Send>,
+        paste: Box<dyn Fn(Message) + Send + 'a>,
         discard: Option<Discard>,
     ) -> Self {
         Self {
             tell,
             news,
+            paste,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
             asked: HashMap::new(),
@@ -195,7 +215,7 @@ impl Files {
                 Job::Take { id, path, into } => {
                     // The last part of the path is chosen by the other computer.
                     let name = last(&path).to_owned();
-                    self.take(id, path, name, into);
+                    self.take(id, path, name, into, u64::MAX);
                 }
                 Job::TakeFolder { id, path, into } => {
                     self.walks.insert(id, (path.clone(), into));
@@ -210,6 +230,7 @@ impl Files {
                     }
                 }
                 Job::Cancel(id) => self.cancel(id),
+                Job::Offer(files) => self.offer(&files),
             }
         }
     }
@@ -218,8 +239,8 @@ impl Files {
         self.tell.send(message).ok();
     }
 
-    fn take(&mut self, id: u32, path: String, name: String, into: PathBuf) {
-        self.asked.insert(id, (name, into));
+    fn take(&mut self, id: u32, path: String, name: String, into: PathBuf, most: u64) {
+        self.asked.insert(id, (name, into, most));
         self.say(Message::GetFile { id, path });
     }
 
@@ -265,20 +286,76 @@ impl Files {
             return self.news(id, 0, 0, State::Failed(why));
         };
         let root = join(folder, &name.to_string_lossy());
+        self.put_tree(id, from, &root, &tree, None);
+    }
+
+    /// Makes a folder there and puts all of `tree` into it, which is in `from` here.
+    fn put_tree(&mut self, id: u32, from: &Path, root: &str, tree: &Tree, paste: Option<Message>) {
         let make = |path| Message::MakeFolder { path, show: false };
-        self.say(make(root.clone()));
+        self.say(make(root.to_owned()));
         for f in &tree.folders {
-            self.say(make(join(&root, f)));
+            self.say(make(join(root, f)));
         }
         let waiting = tree.files.iter().map(|(path, _)| Step::Put {
             from: from.join(path),
             folder: match path.rsplit_once('\\') {
-                Some((inside, _)) => join(&root, inside),
-                None => root.clone(),
+                Some((inside, _)) => join(root, inside),
+                None => root.to_owned(),
             },
         });
         let waiting = waiting.collect();
-        self.start_batch(id, waiting, &tree, None);
+        self.start_batch(id, waiting, tree, None, paste);
+    }
+
+    /// Files and folders were copied here, and the other side shall be able to paste them.
+    fn offer(&mut self, files: &[PathBuf]) {
+        let offered = gather(files);
+        if self.discard.is_some() {
+            // The viewer fetches them.
+            let offered = offered.and_then(|(root, tree)| {
+                let root = root.to_str().ok_or("Its name cannot be sent.")?.to_owned();
+                local(&root).map(|_| (root, tree))
+            });
+            return self.say(match offered {
+                Ok((root, tree)) => Message::ClipboardFiles {
+                    root,
+                    folders: tree.folders,
+                    files: tree.files,
+                },
+                Err(why) => Message::Notice {
+                    text: format!("What was copied there cannot be pasted here: {why}"),
+                },
+            });
+        }
+        self.cancel(PASTE);
+        match offered {
+            Ok((from, tree)) => {
+                let root = format!("{PASTE_ROOT}\\{}", now());
+                let paths = tree.tops().map(|t| join(&root, t)).collect();
+                let paste = Message::PasteFiles { paths };
+                self.put_tree(PASTE, &from, &root, &tree, Some(paste));
+            }
+            Err(why) => self.news(PASTE, 0, 0, State::Failed(why)),
+        }
+    }
+
+    /// Files and folders were copied there. Fetches them, so that they can be pasted here.
+    fn fetch(&mut self, root: &str, tree: &Tree) {
+        self.cancel(PASTE);
+        let begin = || {
+            tree.check()?;
+            let place = new_paste_folder()?;
+            let waiting = lay_out(root, &place, tree, true)?;
+            let path = |t| Some(place.join(t).to_str()?.to_owned());
+            let paths = tree.tops().filter_map(path).collect();
+            Ok((place, waiting, Message::PasteFiles { paths }))
+        };
+        match begin() {
+            Ok((place, waiting, paste)) => {
+                self.start_batch(PASTE, waiting, tree, Some(place), Some(paste));
+            }
+            Err(why) => self.news(PASTE, 0, 0, State::Failed(why)),
+        }
     }
 
     /// The content of a folder that was asked for. Its paths come from the other computer.
@@ -288,28 +365,11 @@ impl Files {
         };
         let begin = || -> Result<_, String> {
             let root = into.join(plain_name(last(&path))?);
-            let make = |p: &Path| {
-                let made = fs::create_dir_all(p);
-                made.map_err(|e| format!("The folder cannot be made: {e}"))
-            };
-            make(&root)?;
-            for f in &tree.folders {
-                make(&root.join(plain_path(f)?))?;
-            }
-            let mut waiting = VecDeque::new();
-            for (file, _) in &tree.files {
-                let inside = plain_path(file)?;
-                let folder = inside.parent().unwrap_or(Path::new(""));
-                waiting.push_back(Step::Get {
-                    path: join(&path, file),
-                    name: last(file).to_owned(),
-                    into: root.join(folder),
-                });
-            }
+            let waiting = lay_out(&path, &root, tree, false)?;
             Ok((root, waiting))
         };
         match begin() {
-            Ok((root, waiting)) => self.start_batch(id, waiting, tree, Some(root)),
+            Ok((root, waiting)) => self.start_batch(id, waiting, tree, Some(root), None),
             Err(why) => self.news(id, 0, 0, State::Failed(why)),
         }
     }
@@ -320,6 +380,7 @@ impl Files {
         waiting: VecDeque<Step>,
         tree: &Tree,
         place: Option<PathBuf>,
+        paste: Option<Message>,
     ) {
         let batch = Batch {
             waiting,
@@ -329,6 +390,7 @@ impl Files {
             failed: tree.skipped as usize,
             first_problem: "A folder cannot be read.".into(),
             place,
+            paste,
         };
         self.batches.insert(id, batch);
         self.fill(id);
@@ -343,6 +405,11 @@ impl Files {
             let Some(step) = b.waiting.pop_front() else {
                 if b.going.is_empty() {
                     let b = self.batches.remove(&id).expect("found above");
+                    match b.paste {
+                        Some(m) if b.failed == 0 && b.place.is_some() => (self.paste)(m),
+                        Some(m) if b.failed == 0 => self.say(m),
+                        _ => {}
+                    }
                     let state = match b.failed {
                         0 => State::Done(b.place),
                         1 => State::Failed(format!("One part is missing: {}", b.first_problem)),
@@ -360,7 +427,12 @@ impl Files {
             b.going.insert(child, 0);
             self.parents.insert(child, id);
             match step {
-                Step::Get { path, name, into } => self.take(child, path, name, into),
+                Step::Get {
+                    path,
+                    name,
+                    into,
+                    most,
+                } => self.take(child, path, name, into, most),
                 Step::Put { from, folder } => {
                     if let Err(why) = self.leave(child, &from, folder) {
                         // Not through `news`, which would come back here for each such file.
@@ -490,6 +562,7 @@ impl Files {
                 | Message::MakeFolder { .. }
                 | Message::Rename { .. }
                 | Message::Delete { .. }
+                | Message::PasteFiles { .. }
         );
         let discard = match (asks, self.discard) {
             (true, None) => return,
@@ -521,7 +594,30 @@ impl Files {
                 };
                 self.take_folder(id, &tree);
             }
+            // Only the viewer fetches: a guest may not make this computer ask.
+            Message::ClipboardFiles {
+                root,
+                folders,
+                files,
+            } if self.discard.is_none() => {
+                let tree = Tree {
+                    folders,
+                    files,
+                    skipped: 0,
+                };
+                self.fetch(&root, &tree);
+            }
+            Message::PasteFiles { paths } => {
+                let path = |p: &String| Some(local(p).ok()?.to_str()?.to_owned());
+                let paths: Vec<_> = paths.iter().filter_map(path).collect();
+                if !paths.is_empty() {
+                    (self.paste)(Message::PasteFiles { paths });
+                }
+            }
             Message::MakeFolder { path, show } => {
+                if around(&path) == PASTE_ROOT {
+                    sweep();
+                }
                 let made = local(&path).and_then(|p| {
                     plain_name(last(&path))?;
                     let made = if show {
@@ -580,7 +676,10 @@ impl Files {
                 }
             }
             Message::FileSize { id, size } => {
-                if let Some((name, folder)) = self.asked.remove(&id) {
+                if let Some((name, folder, most)) = self.asked.remove(&id) {
+                    if size > most {
+                        return self.stop(id, "It has grown meanwhile.".into());
+                    }
                     self.begin(id, folder, &name, size);
                 }
             }
@@ -775,6 +874,131 @@ struct Tree {
     skipped: u32,
 }
 
+impl Tree {
+    /// What is not inside a folder of it.
+    fn tops(&self) -> impl Iterator<Item = &String> {
+        let files = self.files.iter().map(|(path, _)| path);
+        self.folders
+            .iter()
+            .chain(files)
+            .filter(|p| !p.contains('\\'))
+    }
+
+    /// Whether it may go through the clipboard.
+    fn check(&self) -> Result<(), String> {
+        let size = self.files.iter().fold(0, |n, f| f.1.saturating_add(n));
+        let names = self.files.iter().map(|f| &f.0).chain(&self.folders);
+        let bytes: usize = names.map(|n| n.len() + 16).sum();
+        if size > MAX_PASTE {
+            let most = MAX_PASTE / 1024 / 1024;
+            return Err(format!(
+                "It is more than {most} MB. Send it with the Files panel."
+            ));
+        }
+        if self.files.len().max(self.folders.len()) > MAX_TREE || bytes > MAX_PATHS {
+            return Err("These are too many files. Send them with the Files panel.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Files and folders that were copied, with all that is in them, and the folder they are in.
+fn gather(paths: &[PathBuf]) -> Result<(PathBuf, Tree), String> {
+    let first = paths.first().ok_or("Nothing was copied.")?;
+    let root = first.parent().ok_or("A whole drive cannot be copied.")?;
+    if paths.len() > MAX_COPIED {
+        return Err(format!(
+            "More than {MAX_COPIED} files and folders were copied at once."
+        ));
+    }
+    let mut tree = Tree::default();
+    for p in paths {
+        if p.parent() != Some(root) {
+            return Err("Only files of one folder can be copied together.".into());
+        }
+        let name = p.file_name().and_then(|n| n.to_str());
+        let name = name.ok_or("Its name cannot be sent.")?.to_owned();
+        let about = fs::metadata(p).map_err(|e| format!("It cannot be read: {e}"))?;
+        if !about.is_dir() {
+            tree.files.push((name, about.len()));
+            continue;
+        }
+        let inside = walk(p)?;
+        let below = |f: String| join(&name, &f);
+        tree.folders.push(name.clone());
+        tree.folders.extend(inside.folders.into_iter().map(below));
+        let files = inside.files.into_iter();
+        tree.files
+            .extend(files.map(|(f, size)| (join(&name, &f), size)));
+        tree.skipped += inside.skipped;
+    }
+    tree.check()?;
+    Ok((root.to_owned(), tree))
+}
+
+/// Makes the folders of `tree` in `root`, and says how to get its files from `path` on the other
+/// computer. With `strict` no file may be larger than was said.
+fn lay_out(path: &str, root: &Path, tree: &Tree, strict: bool) -> Result<VecDeque<Step>, String> {
+    let make = |p: &Path| {
+        let made = fs::create_dir_all(p);
+        made.map_err(|e| format!("The folder cannot be made: {e}"))
+    };
+    make(root)?;
+    for f in &tree.folders {
+        make(&root.join(plain_path(f)?))?;
+    }
+    let step = |(file, size): &(String, u64)| {
+        let inside = plain_path(file)?;
+        let folder = inside.parent().unwrap_or(Path::new(""));
+        Ok(Step::Get {
+            path: join(path, file),
+            name: last(file).to_owned(),
+            into: root.join(folder),
+            most: if strict { *size } else { u64::MAX },
+        })
+    };
+    tree.files.iter().map(step).collect()
+}
+
+/// A number for a folder that is higher than those before.
+fn now() -> u128 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis())
+}
+
+/// Where files that were copied on the other computer wait to be pasted here.
+fn paste_root() -> Result<PathBuf, String> {
+    let name = if cfg!(test) {
+        "Bloodshare clipboard test"
+    } else {
+        "Bloodshare clipboard"
+    };
+    Ok(bloodshare_host::temp_folder()?.join(name))
+}
+
+fn new_paste_folder() -> Result<PathBuf, String> {
+    sweep();
+    let place = paste_root()?.join(now().to_string());
+    fs::create_dir_all(&place).map_err(|e| format!("The folder cannot be made: {e}"))?;
+    Ok(place)
+}
+
+/// Deletes what was copied earlier, but not the last: it may still be on the clipboard.
+fn sweep() {
+    let read = paste_root().ok().and_then(|r| fs::read_dir(r).ok());
+    let numbered = |e: fs::DirEntry| {
+        let number: u128 = e.file_name().to_str()?.parse().ok()?;
+        Some((number, e.path()))
+    };
+    let all = read.into_iter().flatten().flatten();
+    let mut old: Vec<_> = all.filter_map(numbered).collect();
+    old.sort();
+    old.pop();
+    for (_, path) in old {
+        fs::remove_dir_all(path).ok();
+    }
+}
+
 /// All that is in a folder. Links to other places are left out, as they can lead in circles.
 fn walk(root: &Path) -> Result<Tree, String> {
     let mut tree = Tree::default();
@@ -821,6 +1045,10 @@ fn walk(root: &Path) -> Result<Tree, String> {
 /// A whole path on a drive of this computer. Not one on the network: Windows would sign in there
 /// with this person's name.
 fn local(path: &str) -> Result<PathBuf, String> {
+    if let Some(inside) = path.strip_prefix(PASTE_ROOT) {
+        let inside = inside.strip_prefix('\\').unwrap_or_default();
+        return Ok(paste_root()?.join(plain_path(inside)?));
+    }
     let path = PathBuf::from(path);
     let mut parts = path.components();
     let drive = matches!(
@@ -958,12 +1186,13 @@ mod tests {
                 path: path.clone(),
                 name: "y".into(),
             },
-            Message::Delete { path },
+            Message::Delete { path: path.clone() },
+            Message::PasteFiles { paths: vec![path] },
         ] {
             jobs.send(Job::Heard(m)).unwrap();
         }
         drop(jobs);
-        Files::new(tell, Box::new(|_| {}), None).serve(work, || true);
+        Files::new(tell, Box::new(|_| {}), Box::new(|_| panic!()), None).serve(work, || true);
         assert_eq!(said.try_iter().count(), 0);
         fs::remove_file(own).unwrap();
     }

@@ -7,26 +7,28 @@ mod computers;
 mod install;
 mod store;
 mod theme;
+mod toast;
 mod tools;
 mod view;
 
 use agent::{Desk, Hello, Line, News, Order, PIPE, Word};
-use bloodshare_host::{Clipboard, KeyGrab, is_running, start_as_admin};
+use bloodshare_host::{KeyGrab, is_running, start_as_admin};
 use bloodshare_session::{
-    Access, Host, HostEvent, Nearby, Online, Request, Target, Viewer, ViewerEvent, Who,
-    fetch_release, newest,
+    Access, Host, HostEvent, Nearby, Online, PASTE, Request, SharedClipboard, Target, Viewer,
+    ViewerEvent, Who, fetch_release, newest,
 };
 use bloodshare_wire::{
     Alias, DeviceId, Identity, Message, PeerKey, Permissions, Quality, Secret, ServerAddress,
     Version,
 };
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
-use rune::{AppSpec, NativeSurface, SecretInput, TextEdit, Tx, Waker};
+use rune::{AppSpec, NativeSurface, OverlayHandle, SecretInput, TextEdit, Tx, Waker};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use store::Store;
+use toast::Toast;
 use tools::{Chat, Folder, Guest, Side, Tools};
 
 const PORT: u16 = 47820;
@@ -115,6 +117,8 @@ struct State {
     attempts: u64,
     changed: Option<(Target, PeerKey)>,
     notice: String,
+    /// Shows messages while their chat is out of sight. `None` in tests.
+    toast: Option<OverlayHandle<Toast>>,
 }
 
 struct Own {
@@ -182,7 +186,7 @@ struct Looking {
     /// Off while the person types something for this computer.
     keys_go: Arc<AtomicBool>,
     keys: Option<KeyGrab>,
-    clipboard: Option<Clipboard>,
+    clipboard: Option<SharedClipboard>,
     viewer: Option<Viewer>,
 }
 
@@ -250,13 +254,14 @@ impl Looking {
         }
         if !permissions.clipboard {
             self.clipboard = None;
-        } else if self.clipboard.is_none() {
-            let (front, out) = (front.clone(), self.out.clone());
-            self.clipboard = Some(Clipboard::start(
+        } else if let (None, Some(viewer)) = (&self.clipboard, &self.viewer) {
+            let front = front.clone();
+            self.clipboard = Some(SharedClipboard::start(
+                // Who copies something and then connects wants to paste it there.
+                true,
                 move || front.load(Ordering::Relaxed),
-                move |text| {
-                    out.send(Message::Clipboard { text }).ok();
-                },
+                self.out.clone(),
+                viewer.offer(),
             ));
         }
     }
@@ -401,6 +406,7 @@ impl State {
             attempts: 0,
             changed: None,
             notice,
+            toast: None,
         }
     }
 
@@ -824,8 +830,12 @@ impl State {
             // Only the installed Bloodshare needs help with them, and not here.
             Event::Host(HostEvent::Hands(_)) => {}
             Event::Host(HostEvent::Chat(text)) => {
+                let front = self.front.load(Ordering::Relaxed);
+                let here = front && self.looking.is_none() && self.page.place == Place::Gate;
                 if let Some(g) = &mut self.guest {
-                    g.chat.open = true;
+                    if !(here && g.chat.open) {
+                        toast::show(&self.toast, Side::None, &g.name, &text);
+                    }
                     g.chat.add(false, text);
                 }
             }
@@ -899,7 +909,7 @@ impl State {
     }
 
     fn hear_viewer(&mut self, attempt: u64, event: ViewerEvent) {
-        let front = self.front.clone();
+        let (front, toast) = (self.front.clone(), self.toast.clone());
         let Some(l) = self.current(attempt) else {
             return;
         };
@@ -939,12 +949,14 @@ impl State {
                 }
             }
             ViewerEvent::Chat(text) => {
-                l.side = Side::Chat;
+                if l.side != Side::Chat || !front.load(Ordering::Relaxed) {
+                    toast::show(&toast, Side::Chat, &label(&l.target), &text);
+                }
                 l.chat.add(false, text);
             }
-            ViewerEvent::Clipboard(text) => {
-                if let Some(c) = &l.clipboard {
-                    c.put(text);
+            ViewerEvent::Clipboard(m) => {
+                if let Some(c) = &mut l.clipboard {
+                    c.hear(&m);
                 }
             }
             ViewerEvent::Folder {
@@ -952,6 +964,7 @@ impl State {
                 entries,
                 problem,
             } => l.folder.show(path, entries, problem),
+            ViewerEvent::Transfer(t) if t.id == PASTE => l.news = tools::copied(&t),
             ViewerEvent::Transfer(t) => {
                 if l.folder.hear(t) {
                     l.look_into(l.folder.path.clone());
@@ -1028,8 +1041,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     while let Ok(event) = s.events.1.try_recv() {
         if matches!(
             event,
-            Event::Host(HostEvent::Asked(_) | HostEvent::Chat(_))
-                | Event::Service(Word::Asked(_) | Word::News(News::Chat(_)))
+            Event::Host(HostEvent::Asked(_)) | Event::Service(Word::Asked(_))
         ) {
             tx.focus_window("main");
         }
@@ -1053,7 +1065,11 @@ fn main() {
         families: theme::FAMILIES,
         ..AppSpec::new("Bloodshare", (1040.0, 680.0), init, view::view)
     };
-    rune::App::new(spec)
-        .titlebar(rune::Titlebar::new(theme::BEAM))
-        .run();
+    let mut app = rune::App::new(spec).titlebar(rune::Titlebar::new(theme::BEAM));
+    let toast = toast::add(&mut app);
+    app.init(move || State {
+        toast: Some(toast),
+        ..init()
+    })
+    .run();
 }

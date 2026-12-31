@@ -1,10 +1,11 @@
+use crate::input::FROM_GUEST;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_PACKET};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
 
@@ -21,8 +22,9 @@ thread_local!(static GRAB: RefCell<Option<Grab>> = const { RefCell::new(None) })
 /// Takes the keys that are pressed in a session window, by their place on the keyboard, so that
 /// they work on the other computer and not on this one.
 ///
-/// It looks at keys only while a window of this program is in front and `active` is set. The
-/// Windows key and Alt+Tab stay with this computer, so there is always a way out.
+/// It looks at keys only while a window of this program is in front and `active` is set. Then the
+/// Windows key and Alt+Tab go there too. The way out is the mouse, or Ctrl+Alt+Del, which Windows
+/// keeps for itself.
 pub struct KeyGrab {
     thread: u32,
 }
@@ -75,16 +77,16 @@ impl Drop for KeyGrab {
 impl Grab {
     /// `true` when the key was for the other computer, and this one must not see it.
     fn key(&mut self, key: &KBDLLHOOKSTRUCT) -> bool {
-        // Keys that a program sent, as our own host side does, would go round in circles.
-        if key.flags.contains(LLKHF_INJECTED) {
+        // What a guest presses here would go round in circles. Keys of other programs count, as
+        // people share one keyboard between computers with them, or use one on the screen.
+        if key.dwExtraInfo == FROM_GUEST {
             return false;
         }
-        let code = (key.scanCode as u16, key.flags.contains(LLKHF_EXTENDED));
+        let Some(code) = place_of(key) else {
+            return false;
+        };
         let down = !key.flags.contains(LLKHF_UP);
-        let virtual_key = key.vkCode as u16;
-        let stays = [VK_LWIN.0, VK_RWIN.0].contains(&virtual_key)
-            || virtual_key == VK_TAB.0 && key.flags.contains(LLKHF_ALTDOWN);
-        if stays || !self.active.load(Ordering::Relaxed) || !in_front() {
+        if !self.active.load(Ordering::Relaxed) || !in_front() {
             self.let_go();
             return false;
         }
@@ -107,6 +109,21 @@ impl Grab {
     }
 }
 
+/// Where the key is on the keyboard. `None` for letters that a program sent without any key.
+fn place_of(key: &KBDLLHOOKSTRUCT) -> Option<(u16, bool)> {
+    let extended = key.flags.contains(LLKHF_EXTENDED);
+    if key.vkCode == u32::from(VK_PACKET.0) {
+        return None;
+    }
+    if key.scanCode != 0 {
+        return Some((key.scanCode as u16, extended));
+    }
+    // Some programs say only what the key means.
+    // SAFETY: a plain call.
+    let place = unsafe { MapVirtualKeyW(key.vkCode, MAPVK_VK_TO_VSC_EX) };
+    (place != 0).then_some((place as u16 & 0xFF, extended || place >> 8 == 0xE0))
+}
+
 fn in_front() -> bool {
     let mut process = 0;
     // SAFETY: plain calls; `process` is valid for the call and stays 0 without a window.
@@ -126,4 +143,39 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     // SAFETY: passes on what Windows gave.
     unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn keys_of_other_programs_have_a_place_and_those_of_a_guest_stay_here() {
+        let key = |vk, scan, flags, extra| KBDLLHOOKSTRUCT {
+            vkCode: vk,
+            scanCode: scan,
+            flags,
+            time: 0,
+            dwExtraInfo: extra,
+        };
+        let sent = LLKHF_INJECTED;
+        let place = |vk, scan, flags| place_of(&key(vk, scan, flags, 0));
+        assert_eq!(place(0x5B, 0x5B, LLKHF_EXTENDED), Some((0x5B, true)));
+        // The left Windows key and Escape, without their places.
+        assert_eq!(place(0x5B, 0, sent), Some((0x5B, true)));
+        assert_eq!(place(0x1B, 0, sent), Some((1, false)));
+        assert_eq!(place(0xE7, 0x41, sent), None);
+
+        let count = Rc::new(Cell::new(0));
+        let counted = count.clone();
+        let mut grab = Grab {
+            active: Arc::new(AtomicBool::new(true)),
+            on_key: Box::new(move |_, _, _| counted.set(counted.get() + 1)),
+            held: vec![(1, false)],
+        };
+        assert!(!grab.key(&key(0x1B, 1, sent | LLKHF_UP, FROM_GUEST)));
+        assert_eq!(count.get(), 0);
+    }
 }

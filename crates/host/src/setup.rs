@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
@@ -19,11 +20,13 @@ use windows::core::{GUID, HSTRING, Interface, Owned, PCWSTR, PWSTR, w};
 const UNINSTALL: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Bloodshare");
 const RULE: &str = "name=Bloodshare";
 
-fn known(folder: &GUID) -> Result<PathBuf, String> {
+/// A folder of Windows, or of the person whose token `person` is.
+pub(crate) fn known(folder: &GUID, person: Option<HANDLE>) -> Result<PathBuf, String> {
     // Asked of Windows and not of the environment, which any program of this person can change.
     // SAFETY: Windows gives a text that ends with zero, to be freed as below.
     unsafe {
-        let path = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).map_err(|e| e.message())?;
+        let path =
+            SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, person).map_err(|e| e.message())?;
         let text = path.to_string();
         CoTaskMemFree(Some(path.0.cast()));
         text.map(PathBuf::from).map_err(|e| e.to_string())
@@ -32,7 +35,7 @@ fn known(folder: &GUID) -> Result<PathBuf, String> {
 
 /// Where Bloodshare is once it is installed. Only administrators can change what is in there.
 pub fn program_folder() -> Result<PathBuf, String> {
-    Ok(known(&FOLDERID_ProgramFiles)?.join("Bloodshare"))
+    Ok(known(&FOLDERID_ProgramFiles, None)?.join("Bloodshare"))
 }
 
 /// Makes a folder that only the system and administrators can look into.
@@ -293,7 +296,7 @@ fn netsh(words: &[&str]) -> Result<(), String> {
 }
 
 fn link() -> Result<PathBuf, String> {
-    Ok(known(&FOLDERID_CommonPrograms)?.join("Bloodshare.lnk"))
+    Ok(known(&FOLDERID_CommonPrograms, None)?.join("Bloodshare.lnk"))
 }
 
 fn shortcut(program: &Path) -> windows::core::Result<()> {

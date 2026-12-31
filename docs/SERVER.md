@@ -18,6 +18,17 @@ in place of `YOUR-SERVER`, and paste the line under "Server" in Bloodshare on ev
 - A session through the server uses its traffic twice, in and out: about 5 Mbit/s each way for a
   1366x768 screen that keeps changing, and 9 for 1920x1080.
 
+## Without a rented server
+
+The server can run on a computer at home that stays on. With [Tailscale](https://tailscale.com) on
+that computer and on all others, no port has to be opened. On Windows, with the server from the
+release zip and the Tailscale address of that computer:
+
+    bloodshare-server.exe --listen 100.x.y.z:47821 --data C:\bloodshare-data
+
+Paste the printed line with that address in place of `YOUR-SERVER`. While the server is off, the
+computers can still be reached by address.
+
 ## Look after the data folder
 
 - `server.key` is what computers recognise the server by. Keep it secret and back it up. If it is

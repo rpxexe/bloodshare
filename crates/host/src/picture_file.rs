@@ -1,11 +1,14 @@
 use crate::Picture;
 use std::path::Path;
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, GENERIC_WRITE};
+use windows::Win32::Graphics::Gdi::{HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
+    STREAM_SEEK_END, STREAM_SEEK_SET,
 };
-use windows::core::{HSTRING, Result};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::core::{HSTRING, Interface, Result};
 
 impl Picture {
     /// The way back from [`Self::fill_from_bgra`]: packed rows of blue, green and red.
@@ -25,19 +28,113 @@ impl Picture {
     }
 }
 
-/// Writes a picture as PNG.
-pub fn save_png(picture: &Picture, path: &Path) -> Result<()> {
-    let (width, height) = (picture.width as u32, picture.height as u32);
-    let data = picture.bgr();
-    // SAFETY: plain calls on live objects; `data` holds `height` rows of `3 * width` bytes.
+/// The most pixels of a picture on the clipboard: more than the largest screens have.
+const MAX_PIXELS: u64 = 40_000_000;
+
+/// A picture as the clipboard has it: rows of blue, green and red from the top, each filled up to
+/// a multiple of four bytes.
+#[derive(Hash)]
+pub(crate) struct Pixels {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bgr: Vec<u8>,
+}
+
+impl Pixels {
+    pub(crate) fn stride(width: u32) -> u32 {
+        (width * 3).next_multiple_of(4)
+    }
+
+    /// `picture` must be a bitmap that stays while this runs.
+    ///
+    /// shortcut: what can be seen through becomes solid. Upgrade by taking the format "PNG", which
+    /// some programs copy as well.
+    pub(crate) fn from_bitmap(picture: HBITMAP) -> Result<Self> {
+        // SAFETY: plain calls on live objects.
+        unsafe {
+            let bitmap = factory()?.CreateBitmapFromHBITMAP(
+                picture,
+                HPALETTE::default(),
+                WICBitmapIgnoreAlpha,
+            )?;
+            Self::copy(&bitmap.cast()?)
+        }
+    }
+
+    /// `png` comes from the other computer. Nothing but PNG is tried.
+    pub(crate) fn from_png(png: &[u8]) -> Result<Self> {
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: `png` outlives the decoder.
+        unsafe { Self::copy(&decode(&factory()?, png)?) }
+    }
+
+    unsafe fn copy(from: &IWICBitmapSource) -> Result<Self> {
+        // SAFETY: plain calls on live objects, and `bgr` has the size asked.
+        unsafe {
+            let (mut width, mut height) = (0, 0);
+            from.GetSize(&mut width, &mut height)?;
+            if u64::from(width) * u64::from(height) > MAX_PIXELS {
+                return Err(E_INVALIDARG.into());
+            }
+            let stride = Self::stride(width);
+            let mut bgr = vec![0; stride as usize * height as usize];
+            WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, from)?.CopyPixels(
+                std::ptr::null(),
+                stride,
+                &mut bgr,
+            )?;
+            Ok(Self { width, height, bgr })
+        }
+    }
+
+    pub(crate) fn to_png(&self) -> Result<Vec<u8>> {
+        // SAFETY: plain calls on live objects; `png` has room for what is read.
+        unsafe {
+            let stream = SHCreateMemStream(None).ok_or(E_OUTOFMEMORY)?;
+            let stride = Self::stride(self.width);
+            encode(
+                &factory()?,
+                &stream,
+                (self.width, self.height),
+                stride,
+                &self.bgr,
+            )?;
+            let mut size = 0;
+            stream.Seek(0, STREAM_SEEK_END, Some(&mut size))?;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut png = vec![0; size as usize];
+            let mut read = 0;
+            stream
+                .Read(png.as_mut_ptr().cast(), size as u32, Some(&mut read))
+                .ok()?;
+            png.truncate(read as usize);
+            Ok(png)
+        }
+    }
+}
+
+fn factory() -> Result<IWICImagingFactory> {
+    // SAFETY: plain calls.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = factory.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+    }
+}
+
+/// `data` must hold rows of `stride` bytes of blue, green and red.
+unsafe fn encode(
+    factory: &IWICImagingFactory,
+    to: &IStream,
+    (width, height): (u32, u32),
+    stride: u32,
+    data: &[u8],
+) -> Result<()> {
+    // SAFETY: plain calls on live objects.
+    unsafe {
         let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        encoder.Initialize(to, WICBitmapEncoderNoCache)?;
         let mut frame = None;
         encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
         let frame = frame.expect("set when the call succeeds");
@@ -45,19 +142,16 @@ pub fn save_png(picture: &Picture, path: &Path) -> Result<()> {
         frame.SetSize(width, height)?;
         let mut format = GUID_WICPixelFormat24bppBGR;
         frame.SetPixelFormat(&mut format)?;
-        frame.WritePixels(height, 3 * width, &data)?;
+        frame.WritePixels(height, stride, data)?;
         frame.Commit()?;
         encoder.Commit()
     }
 }
 
-/// Reads a PNG: its width, its height, and red, green, blue and alpha of each pixel.
-pub fn load_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    // SAFETY: plain calls on live objects; `png` outlives the stream, and `rgba` has the size asked.
+/// `png` must outlive what comes out.
+unsafe fn decode(factory: &IWICImagingFactory, png: &[u8]) -> Result<IWICBitmapSource> {
+    // SAFETY: plain calls on live objects.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = factory.CreateStream()?;
         stream.InitializeFromMemory(png)?;
         let decoder = factory.CreateDecoderFromStream(
@@ -65,7 +159,30 @@ pub fn load_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        let picture = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &decoder.GetFrame(0)?)?;
+        decoder.GetFrame(0)?.cast()
+    }
+}
+
+/// Writes a picture as PNG.
+pub fn save_png(picture: &Picture, path: &Path) -> Result<()> {
+    let (width, height) = (picture.width as u32, picture.height as u32);
+    let data = picture.bgr();
+    // SAFETY: plain calls on live objects; `data` holds `height` rows of `3 * width` bytes.
+    unsafe {
+        let factory = factory()?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+        encode(&factory, &stream, (width, height), 3 * width, &data)
+    }
+}
+
+/// Reads a PNG: its width, its height, and red, green, blue and alpha of each pixel.
+pub fn load_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    // SAFETY: plain calls on live objects; `png` outlives the decoder, and `rgba` has the size
+    // asked.
+    unsafe {
+        let picture = decode(&factory()?, png)?;
+        let picture = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &picture)?;
         let (mut width, mut height) = (0, 0);
         picture.GetSize(&mut width, &mut height)?;
         let mut rgba = vec![0; width as usize * height as usize * 4];

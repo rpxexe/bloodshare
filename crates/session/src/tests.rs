@@ -8,6 +8,7 @@ use bloodshare_wire::{
     ServerAddress, Version,
 };
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -16,10 +17,14 @@ use std::time::{Duration, Instant};
 static SCREEN: Mutex<()> = Mutex::new(());
 const LONG: Duration = Duration::from_secs(10);
 
+/// As if these files were copied on the host.
+type Offer = Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>;
+
 struct Rig {
     host: Host,
     events: mpsc::Receiver<HostEvent>,
     done: mpsc::Receiver<Message>,
+    offer: Arc<Mutex<Option<Offer>>>,
     address: SocketAddr,
 }
 
@@ -39,13 +44,16 @@ fn rig() -> Rig {
     let address = listener.local_addr().unwrap();
     let (event, events) = mpsc::channel();
     let (did, done) = mpsc::channel();
+    let offer = Arc::new(Mutex::new(None));
+    let offers = offer.clone();
     let host = Host::with(
         Arc::new(Identity::generate().unwrap()),
         Access::default(),
         Arc::new(move |e| {
             event.send(e).ok();
         }),
-        Arc::new(move |_, _, _| {
+        Arc::new(move |_, _, _, offer| {
+            *offers.lock().unwrap() = Some(offer);
             let did = did.clone();
             Box::new(move |m| {
                 did.send(m.clone()).ok();
@@ -58,6 +66,7 @@ fn rig() -> Rig {
         host,
         events,
         done,
+        offer,
         address,
     }
 }
@@ -630,6 +639,72 @@ fn files_go_both_ways_whole_and_never_over_another_or_without_permission() {
 }
 
 #[test]
+fn copied_files_can_be_pasted_on_the_other_side_if_they_are_not_too_large() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let root = std::env::temp_dir().join(format!("bloodshare-copied-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("Ordner").join("leer")).unwrap();
+    std::fs::write(root.join("a.txt"), "one").unwrap();
+    std::fs::write(root.join("Ordner").join("b.txt"), vec![7; 300_000]).unwrap();
+    let copied = vec![root.join("a.txt"), root.join("Ordner")];
+    let check = |paths: &[String]| {
+        let [folder, file] = paths else {
+            panic!("{paths:?}")
+        };
+        let folder = std::path::Path::new(folder);
+        assert!(folder.ends_with("Ordner") && !folder.starts_with(&root));
+        assert!(folder.join("leer").is_dir());
+        assert_eq!(std::fs::read(folder.join("b.txt")).unwrap(), [7; 300_000]);
+        assert_eq!(std::fs::read(file).unwrap(), b"one");
+    };
+
+    let rig = rig();
+    let (viewer, seen) = rig.viewer();
+    rig.asked().accept(Permissions::ALL);
+    wait(&seen, "opening", |e| matches!(e, ViewerEvent::Opened(_)));
+    viewer.offer()(copied.clone());
+    assert_eq!(end_of(&seen, PASTE), State::Done(None));
+    let Message::PasteFiles { paths } = rig.done.recv_timeout(LONG).unwrap() else {
+        panic!("not pasted there")
+    };
+    check(&paths);
+
+    let offer = rig.offer.lock().unwrap().clone().unwrap();
+    offer(copied.clone());
+    let paths = next(&seen, "files", |e| match e {
+        ViewerEvent::Clipboard(Message::PasteFiles { paths }) => Some(paths),
+        _ => None,
+    });
+    check(&paths);
+    assert!(matches!(end_of(&seen, PASTE), State::Done(Some(_))));
+
+    let large = root.join("large.bin");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(256 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    viewer.offer()(vec![large.clone()]);
+    assert!(matches!(end_of(&seen, PASTE), State::Failed(why) if why.contains("Files panel")));
+    offer(vec![large]);
+    wait(
+        &seen,
+        "notice",
+        |e| matches!(e, ViewerEvent::Notice(t) if t.contains("Files panel")),
+    );
+
+    let less = Permissions {
+        files: false,
+        ..Permissions::ALL
+    };
+    assert!(rig.host.allow(less));
+    viewer.offer()(copied);
+    assert!(matches!(end_of(&seen, PASTE), State::Failed(_)));
+    assert!(rig.done.try_recv().is_err());
+    let place = std::path::Path::new(&paths[0]).ancestors().nth(2).unwrap();
+    assert!(place.ends_with("Bloodshare clipboard test"));
+    std::fs::remove_dir_all(place).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn whole_folders_go_both_ways_and_things_there_can_be_made_and_renamed() {
     let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
     let root = std::env::temp_dir().join(format!("bloodshare-tree-{}", std::process::id()));
@@ -1018,6 +1093,7 @@ fn a_guest_let_in_by_a_person_gets_no_more_rights_than_that_person() {
         host,
         events,
         done,
+        offer: Arc::default(),
         address,
     };
     let (viewer, seen) = rig.viewer();

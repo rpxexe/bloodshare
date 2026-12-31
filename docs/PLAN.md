@@ -53,7 +53,9 @@ do not interoperate.
 5. Session tools: clipboard, file manager, chat, several monitors, quality settings, audio.
    Built 2026-12-30. Mouse and keyboard, clipboard, sound and files are allowed one by one, also
    while a session is open, and the controlled computer checks each message against that. The
-   clipboard carries text only, and text that a password manager marks as private stays. Files go
+   clipboard carries text, pictures as PNG up to 32 MB, and files and folders up to 256 MB, and what
+   a password manager marks as private stays. Copied files go over at once into the temporary
+   folder, where the last ones stay, and need the permission for files too. Files go
    both ways; a file never takes the place of another, and it
    has the ending `.part` until it is whole. Only paths on drives can be opened, because Windows
    would send the person's name and password hash to a network path. Sound goes as IMA ADPCM at
@@ -74,8 +76,8 @@ do not interoperate.
    anybody has signed in. Remote printing needs a printer driver and is open.
 7. Around it: address book, recent sessions, LAN discovery, aliases, command line, service with
    Ctrl+Alt+Del and elevation, installer, updates.
-   Built 2026-12-30. The service, the installation and Ctrl+Alt+Del have not run yet: they need an
-   administrator, and a computer that may be changed. To try there: install, sign out, connect with
+   Built 2026-12-30. The installation and the service have run on a second computer. Ctrl+Alt+Del,
+   elevation and updates have not been tried. To try there: sign out, connect with
    the password, sign in, answer an administrator prompt, restart, update, remove.
    - `bloodshare --install` puts the program and `bloodshare_core.dll` into Program Files. The
      service keeps one agent, as the system, in the session at the screen. The agent takes the

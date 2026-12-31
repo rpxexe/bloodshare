@@ -1,12 +1,13 @@
 use crate::Access;
+use crate::clipboard::{SharedClipboard, is_about_clipboard};
 use crate::files::{self, Discard, Files, JOBS, Job};
 use crate::line::{tidy, write};
 use crate::nearby::{Nearby, answer};
 use crate::rules::{Action, Guest, Tries};
 use crate::tunnel::{Tunnels, is_about_tunnels};
 use bloodshare_host::{
-    Board, Clipboard, Curtain, Encoder, Input, Listener, MAX_CLIPBOARD, Picture, Screen,
-    act_as_person, adapters, displays, information, pack, recycle, recycle_for_person,
+    Board, Curtain, Encoder, Input, Listener, MAX_CLIPBOARD, Picture, Screen, act_as_person,
+    adapters, displays, information, pack, recycle, recycle_for_person,
 };
 use bloodshare_wire::{
     Alias, DeviceId, Error, Identity, Message, PATIENCE, PeerKey, Permissions, Purpose, Quality,
@@ -14,6 +15,7 @@ use bloodshare_wire::{
 };
 use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -124,7 +126,9 @@ type Rules = Arc<Mutex<Guest>>;
 type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
 /// Makes what acts on this computer for a guest: mouse, keyboard, clipboard, drawing, curtain,
 /// and locking. With events, the mouse and keyboard are left to [`HostEvent::Hands`].
-type Apply = Arc<dyn Fn(Rules, mpsc::Sender<Message>, Option<Events>) -> Act + Send + Sync>;
+type Apply = Arc<dyn Fn(Rules, mpsc::Sender<Message>, Option<Events>, Offer) -> Act + Send + Sync>;
+/// Takes the files that are copied here.
+type Offer = Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>;
 type Act = Box<dyn FnMut(&Message) + Send>;
 
 /// Whose mouse and keyboard rights a guest has.
@@ -221,7 +225,7 @@ impl Host {
     }
 
     fn hands() -> Apply {
-        let apply: Apply = Arc::new(|rules, tell, person| {
+        let apply: Apply = Arc::new(|rules, tell, person, offer| {
             let mut hands = match person {
                 Some(events) => Reach::Person(PersonsHands(events)),
                 None => Reach::Own(Input::default()),
@@ -230,14 +234,15 @@ impl Host {
             let mut board: Option<Board> = None;
             let mut curtain: Option<Curtain> = None;
             let say = tell.clone();
-            let clipboard = Clipboard::start(
+            let mut clipboard = SharedClipboard::start(
+                false,
                 move || lock(&rules).allows(Action::Clipboard),
-                move |text| {
-                    tell.send(Message::Clipboard { text }).ok();
-                },
+                tell,
+                move |files| offer(files),
             );
             Box::new(move |m| match m {
-                Message::Clipboard { text } => clipboard.put(text.clone()),
+                Message::PasteFiles { .. } => clipboard.hear(m),
+                m if is_about_clipboard(m) => clipboard.hear(m),
                 Message::Draw { begins, x, y } => {
                     if board.is_none() {
                         board = Board::open().ok();
@@ -565,11 +570,21 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
     stream.set_read_timeout(Some(PATIENCE))?;
     let (tell, words) = mpsc::channel();
     *lock(&seat.guest.tell) = Some(tell.clone());
+    let (work, jobs) = mpsc::sync_channel(JOBS);
+    let work = Arc::new(work);
+    // Weak, as the thread for files ends when nobody can give it work any more.
+    let to_files = Arc::downgrade(&work);
+    let offer = Arc::new(move |files| {
+        if let Some(work) = to_files.upgrade() {
+            work.send(Job::Offer(files)).ok();
+        }
+    });
     let room = Room::new(
         seat.guest.rules.clone(),
         tell,
         &shared.apply,
         as_person.then(|| events.clone()),
+        offer,
     );
     let problem = std::thread::scope(|scope| {
         let macs = adapters();
@@ -591,7 +606,6 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
             problem
         });
         scope.spawn(|| play(&room));
-        let (work, jobs) = mpsc::sync_channel(JOBS);
         scope.spawn(|| {
             let system = shared.system;
             let discard = if system {
@@ -599,7 +613,8 @@ fn receive(stream: &TcpStream, address: Option<SocketAddr>, shared: &Shared) -> 
             } else {
                 recycle as Discard
             };
-            let files = Files::new(room.tell.clone(), Box::new(|_| {}), Some(discard));
+            let paste = Box::new(|m| room.act(Action::Clipboard, &m));
+            let files = Files::new(room.tell.clone(), Box::new(|_| {}), paste, Some(discard));
             // Asked before each job, as somebody else may have signed in.
             files.serve(jobs, || {
                 room.allows(Action::Files) && (!system || act_as_person())
@@ -652,10 +667,12 @@ impl Room {
         tell: mpsc::Sender<Message>,
         apply: &Apply,
         person: Option<Events>,
+        offer: Offer,
     ) -> Self {
         let as_person = person.is_some();
         let (apply, to_rules, say) = (apply.clone(), rules.clone(), tell.clone());
-        let make = Box::new(move || apply(to_rules.clone(), say.clone(), person.clone()));
+        let make =
+            Box::new(move || apply(to_rules.clone(), say.clone(), person.clone(), offer.clone()));
         Self {
             hands: Mutex::new(Hands {
                 act: make(),
@@ -787,7 +804,7 @@ fn obey(
             | Message::Draw { .. }
             | Message::SecureAttention
             | Message::WipeDrawing => room.act(Action::Input, &message),
-            Message::Clipboard { .. } => room.act(Action::Clipboard, &message),
+            m if is_about_clipboard(&m) => room.act(Action::Clipboard, &m),
             Message::SetPrivacy { .. } => room.act(Action::Privacy, &message),
             Message::Lock | Message::Restart => room.act(Action::Restart, &message),
             Message::KeyFrame => room.wants_key_frame.store(true, Ordering::Relaxed),

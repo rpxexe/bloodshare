@@ -1,11 +1,12 @@
 //! Programs and work for the person who is signed in, for a program that runs as the system.
 
 use crate::desktop::is_agent;
+use crate::setup::known;
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::*;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -59,6 +60,20 @@ pub fn act_as_person() -> bool {
         }
         is
     }
+}
+
+/// Where the person who is signed in has files that need not stay.
+pub fn temp_folder() -> Result<PathBuf, String> {
+    // A thread of its own, as this one may have lent rights that are too few to ask.
+    let folder = std::thread::spawn(|| match person() {
+        Some(p) => {
+            let person = Some(HANDLE(p.as_raw_handle()));
+            Ok(known(&FOLDERID_LocalAppData, person)?.join("Temp"))
+        }
+        None => Ok(std::env::temp_dir()),
+    });
+    let none = || Err("There is no folder for this.".into());
+    folder.join().unwrap_or_else(|_| none())
 }
 
 /// Whether this program runs for another account than the one that is signed in here, as when

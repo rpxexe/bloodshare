@@ -5,6 +5,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+/// Marks the keys that a guest presses here, so that [`crate::KeyGrab`] knows them again.
+pub(crate) const FROM_GUEST: usize = 0x426C_6F6F;
+
 /// Moves the mouse and keyboard for a guest. Whether the guest may is for the caller to check.
 ///
 /// Windows itself keeps this away from programs that run as administrator, unless Bloodshare
@@ -158,6 +161,7 @@ fn key(scan_code: u16, extended: bool, down: bool) -> INPUT {
     let ki = KEYBDINPUT {
         wScan: scan_code,
         dwFlags: flags,
+        dwExtraInfo: FROM_GUEST,
         ..Default::default()
     };
     INPUT {
