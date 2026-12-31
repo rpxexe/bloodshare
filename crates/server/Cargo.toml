@@ -9,6 +9,8 @@ default-run = "bloodshare-server"
 [dependencies]
 bloodshare-wire = { path = "../wire" }
 getrandom = "0.4.4"
+hmac = "0.13.0"
+sha2 = "0.11"
 
 [lints]
 workspace = true

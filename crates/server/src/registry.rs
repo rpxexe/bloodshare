@@ -1,6 +1,12 @@
 //! Which ID belongs to which key. An ID is never given away again.
+//!
+//! IDs are worked out from the key of the computer, so that they come out the same when a web host
+//! has thrown the list away. The key of the server goes in too: otherwise anybody could try out
+//! keys at home until one has the ID of somebody else.
 
 use bloodshare_wire::{Alias, DeviceId, Identity, PeerKey};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -9,12 +15,25 @@ use std::path::{Path, PathBuf};
 
 pub(crate) struct Registry {
     file: File,
+    secret: [u8; 32],
     by_key: HashMap<PeerKey, DeviceId>,
     by_id: HashMap<DeviceId, PeerKey>,
 }
 
+/// The ID of `key`, or the next one to try when that is taken.
+fn worked_out(secret: &[u8; 32], key: PeerKey, tries: u32) -> Option<DeviceId> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+    mac.update(b"bloodshare-id/1");
+    mac.update(&key.0);
+    mac.update(&tries.to_be_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let number = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // `%` would favour some IDs, so numbers outside the range are passed over.
+    DeviceId::new(number >> 2)
+}
+
 impl Registry {
-    pub(crate) fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn open(path: &Path, secret: &[u8; 32]) -> Result<Self, Box<dyn Error>> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -44,6 +63,7 @@ impl Registry {
         }
         Ok(Self {
             file,
+            secret: *secret,
             by_key,
             by_id,
         })
@@ -55,14 +75,10 @@ impl Registry {
 
     /// A new ID for a key that has none. It is on the disk before anyone hears of it.
     pub(crate) fn add(&mut self, key: PeerKey) -> io::Result<DeviceId> {
-        let id = loop {
-            let number = getrandom::u32().map_err(io::Error::other)?;
-            // `%` would favour some IDs, so numbers outside the range are drawn again.
-            match DeviceId::new(number >> 2) {
-                Some(id) if !self.by_id.contains_key(&id) => break id,
-                _ => {}
-            }
-        };
+        let id = (0..=u32::MAX)
+            .filter_map(|tries| worked_out(&self.secret, key, tries))
+            .find(|id| !self.by_id.contains_key(id))
+            .ok_or_else(|| io::Error::other("there is no free ID"))?;
         let line = format!("{} {}\n", id.number(), key.hex());
         let before = self.file.metadata()?.len();
         let written = self
@@ -195,21 +211,27 @@ mod tests {
         let (path, secret) = (folder.join("ids.txt"), folder.join("server.key"));
         let (a, b) = (PeerKey([1; 32]), PeerKey([2; 32]));
 
-        let mut r = Registry::open(&path).unwrap();
+        let mut r = Registry::open(&path, &[7; 32]).unwrap();
         let id = r.add(a).unwrap();
         drop(r);
         let whole = fs::read_to_string(&path).unwrap();
         fs::write(&path, format!("{whole}1234")).unwrap();
-        let mut r = Registry::open(&path).unwrap();
+        let mut r = Registry::open(&path, &[7; 32]).unwrap();
         assert_eq!((r.id(a), r.id(b)), (Some(id), None));
         let second = r.add(b).unwrap();
         assert_ne!(second, id);
         drop(r);
-        let r = Registry::open(&path).unwrap();
+        let r = Registry::open(&path, &[7; 32]).unwrap();
         assert_eq!((r.id(a), r.id(b)), (Some(id), Some(second)));
         drop(r);
+        fs::remove_file(&path).unwrap();
+        let mut r = Registry::open(&path, &[7; 32]).unwrap();
+        assert_eq!((r.add(b).unwrap(), r.add(a).unwrap()), (second, id));
+        drop(r);
+        fs::remove_file(&path).unwrap();
+        assert_ne!(Registry::open(&path, &[8; 32]).unwrap().add(a).unwrap(), id);
         fs::write(&path, format!("nonsense\n{whole}")).unwrap();
-        assert!(Registry::open(&path).is_err());
+        assert!(Registry::open(&path, &[7; 32]).is_err());
 
         let key = identity(&secret).unwrap().public();
         assert_eq!(identity(&secret).unwrap().public(), key);

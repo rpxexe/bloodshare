@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: bloodshare
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      # What `bloodshare-server --new-key` prints. Render asks for it once.
+      - key: BLOODSHARE_SERVER_KEY
+        sync: false

@@ -349,13 +349,13 @@ impl Agent {
     }
 
     fn go_online(&self, port: u16) {
-        let (server, near) = {
+        let (server, near, alias) = {
             let told = lock(&self.told);
             let near = told.address.as_ref().ok().copied();
-            (told.server.clone(), near)
+            (told.server.clone(), near, told.alias.clone())
         };
         let near = near.map(|ip| SocketAddr::new(ip, port));
-        *lock(&self.online) = server.map(|s| self.host.go_online(s, near));
+        *lock(&self.online) = server.map(|s| self.host.go_online(s, near, alias));
     }
 
     /// Talks to windows for as long as the program runs.

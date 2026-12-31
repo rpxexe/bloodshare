@@ -1,6 +1,7 @@
 //! The way through the server: being found there, and finding others.
 
 use crate::host::{Host, HostEvent, Shared};
+use crate::tls;
 use bloodshare_wire::{
     Alias, DeviceId, Error, FromServer, Identity, MAX_RELEASE, Opened, PATIENCE, PeerKey, Purpose,
     ServerAddress, Ticket, ToServer, Until, Version, connect,
@@ -79,10 +80,19 @@ impl Place {
 /// closed.
 fn dial(server: &ServerAddress, me: &Identity, place: &Place) -> Result<Option<Way>, String> {
     let host = &server.host;
+    let web = host.split_once("://");
+    let encrypted = web.is_some_and(|(scheme, _)| scheme == "wss");
+    let mut place_of = web.map_or(host.as_str(), |(_, name)| name).to_owned();
+    let has_port = place_of
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    if !has_port {
+        place_of += if encrypted { ":443" } else { ":80" };
+    }
     let failed = |e: std::io::Error| format!("The server {host} does not answer: {e}");
     let mut last = std::io::ErrorKind::NotFound.into();
     let mut open = None;
-    for address in host.to_socket_addrs().map_err(failed)? {
+    for address in place_of.to_socket_addrs().map_err(failed)? {
         match TcpStream::connect_timeout(&address, PATIENCE) {
             Ok(s) => {
                 open = Some(s);
@@ -91,10 +101,16 @@ fn dial(server: &ServerAddress, me: &Identity, place: &Place) -> Result<Option<W
             Err(e) => last = e,
         }
     }
-    let stream = Arc::new(open.ok_or(last).map_err(failed)?);
+    let mut stream = Arc::new(open.ok_or(last).map_err(failed)?);
     stream.set_nodelay(true).map_err(failed)?;
     if !place.hold(&stream) {
         return Ok(None);
+    }
+    if web.is_some() {
+        stream = Arc::new(tls::enter(stream, &place_of, encrypted).map_err(failed)?);
+        if !place.hold(&stream) {
+            return Ok(None);
+        }
     }
     let opened = connect(&mut Until::patient(&stream), me, Purpose::Server)
         .map_err(|e| format!("The server {host} cannot be used: {e}"))?;
@@ -210,8 +226,14 @@ impl Drop for Online {
 
 impl Host {
     /// `near` is where this computer listens in its own network. News comes as
-    /// [`HostEvent::Server`].
-    pub fn go_online(&self, server: ServerAddress, near: Option<SocketAddr>) -> Online {
+    /// [`HostEvent::Server`]. `alias` is the name that this computer had there: it is asked for
+    /// again on every new line, as a web host may have lost the list.
+    pub fn go_online(
+        &self,
+        server: ServerAddress,
+        near: Option<SocketAddr>,
+        mut alias: Option<Alias>,
+    ) -> Online {
         let place = Place::default();
         let (shared, here) = (self.shared.clone(), place.clone());
         let orders = Orders::default();
@@ -220,7 +242,15 @@ impl Host {
             let mut wait = FIRST_WAIT;
             loop {
                 let mut was_online = false;
-                let ended = stay(&shared, &server, near, &here, &to_line, &mut was_online);
+                let ended = stay(
+                    &shared,
+                    &server,
+                    near,
+                    &here,
+                    &to_line,
+                    &mut was_online,
+                    &mut alias,
+                );
                 *to_line.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 if here.is_closed() {
                     return;
@@ -248,6 +278,7 @@ fn stay(
     place: &Place,
     orders: &Orders,
     was_online: &mut bool,
+    alias: &mut Option<Alias>,
 ) -> String {
     let mut run = || -> Result<(), String> {
         let words = |e: Error| format!("The line to the server broke: {e}");
@@ -271,6 +302,9 @@ fn stay(
         std::thread::scope(|scope| {
             let (tell, told) = mpsc::channel();
             let (asked, answers) = mpsc::channel();
+            if alias.is_some() {
+                tell.send(alias.clone()).ok();
+            }
             *orders.lock().unwrap_or_else(PoisonError::into_inner) = Some(tell);
             let stream = &*stream;
             scope.spawn(move || {
@@ -294,9 +328,12 @@ fn stay(
                     FromServer::Pong => {}
                     // Answers come in the order of the questions.
                     answer @ (FromServer::AliasSet(_) | FromServer::TooMany) => {
-                        let alias = answers.try_recv().map_err(|_| words(Error::Malformed))?;
+                        let asked = answers.try_recv().map_err(|_| words(Error::Malformed))?;
                         (shared.events)(HostEvent::Alias(match answer {
-                            FromServer::AliasSet(true) => Ok(alias),
+                            FromServer::AliasSet(true) => {
+                                alias.clone_from(&asked);
+                                Ok(asked)
+                            }
                             FromServer::AliasSet(false) => {
                                 Err("Another computer has this name.".into())
                             }

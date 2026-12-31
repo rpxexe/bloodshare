@@ -244,8 +244,12 @@ impl Drop for Hub {
 }
 
 fn hub(name: &str) -> Hub {
+    hub_at(name, None)
+}
+
+fn hub_at(name: &str, proxy: Option<String>) -> Hub {
     let folder = std::env::temp_dir().join(format!("bloodshare-{name}-{}", std::process::id()));
-    let server = Server::open(&folder).unwrap();
+    let server = Server::open(&folder, None, proxy).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let key = server.key();
@@ -258,7 +262,7 @@ fn hub(name: &str) -> Hub {
 
 impl Rig {
     fn online(&self, hub: &Hub, near: Option<SocketAddr>) -> (Online, DeviceId) {
-        let online = self.host.go_online(hub.address.clone(), near);
+        let online = self.host.go_online(hub.address.clone(), near, None);
         match self.events.recv_timeout(LONG).unwrap() {
             HostEvent::Server(Ok(id)) => (online, id),
             HostEvent::Server(Err(e)) => panic!("not online: {e}"),
@@ -311,6 +315,69 @@ fn a_call_by_id_goes_through_the_server_when_there_is_no_direct_way() {
     assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
     rig.host.end_session();
     wait(&seen, "end", |e| matches!(e, ViewerEvent::Ended));
+}
+
+#[test]
+fn a_server_at_a_web_host_does_the_same_and_keeps_ids_and_names_when_its_disk_is_emptied() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut hub, rig) = (hub("web"), rig());
+    hub.address.host = format!("ws://{}", hub.address.host);
+    let (online, id) = rig.online(&hub, Some(rig.address));
+    let desk = Alias::parse("web-desk").unwrap();
+    online.set_alias(Some(desk.clone())).unwrap();
+    assert!(matches!(
+        rig.events.recv_timeout(LONG),
+        Ok(HostEvent::Alias(Ok(Some(_))))
+    ));
+    drop(online);
+
+    // Another server with the same key and an empty folder.
+    let folder = hub.folder.join("again");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(hub.folder.join("server.key"), folder.join("server.key")).unwrap();
+    let server = Server::open(&folder, None, None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    hub.address.host = format!("ws://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || server.run(&listener));
+    let _online = rig
+        .host
+        .go_online(hub.address.clone(), None, Some(desk.clone()));
+    assert!(matches!(rig.events.recv_timeout(LONG), Ok(HostEvent::Server(Ok(i))) if i == id));
+    assert!(matches!(
+        rig.events.recv_timeout(LONG),
+        Ok(HostEvent::Alias(Ok(Some(_))))
+    ));
+
+    let (viewer, seen, shown) = call(hub.address.clone(), Who::Alias(desk));
+    let request = rig.asked();
+    assert_eq!(request.address, None);
+    assert_eq!(shown.recv().unwrap(), rig.host.shared.me.public());
+    request.accept(Permissions::ALL);
+    wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+    viewer.send(MOVE);
+    assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
+    rig.host.end_session();
+    wait(&seen, "end", |e| matches!(e, ViewerEvent::Ended));
+}
+
+#[test]
+fn a_server_at_a_web_host_refuses_a_caller_that_the_host_does_not_name() {
+    let mut hub = hub_at("nameless", Some("X-Caller".into()));
+    let me = Identity::generate().unwrap();
+    assert!(newest(&hub.address, &me).is_err(), "a plain line");
+    hub.address.host = format!("ws://{}", hub.address.host);
+    let why = newest(&hub.address, &me).unwrap_err();
+    assert!(why.contains("500"), "{why}");
+}
+
+/// Shows that TLS works with a real web host. It gets as far as a refused WebSocket.
+#[test]
+#[ignore = "needs the internet"]
+fn a_real_web_host_is_reached_over_tls() {
+    let me = Identity::generate().unwrap();
+    let server = ServerAddress::parse(&format!("wss://example.com#{}", me.public().hex()));
+    let why = newest(&server.unwrap(), &me).unwrap_err();
+    assert!(why.contains("the web server answered"), "{why}");
 }
 
 #[test]

@@ -10,9 +10,9 @@ mod relay;
 
 use bloodshare_wire::{
     DeviceId, Error, FromServer, Identity, MAX_RELEASE, PATIENCE, PeerKey, Purpose, Receiver,
-    Release, Sender, Ticket, ToServer, Until, accept,
+    Release, Sender, Ticket, ToServer, Until, accept, web,
 };
-use limits::{Limits, Place};
+use limits::{Limits, Place, network};
 use registry::{Aliases, Registry};
 use std::collections::HashMap;
 use std::fs::File;
@@ -48,6 +48,7 @@ pub struct Server {
     calls: Mutex<HashMap<Ticket, Call>>,
     limits: Arc<Limits>,
     lines: AtomicU64,
+    proxy: Option<String>,
 }
 
 #[derive(Clone)]
@@ -96,7 +97,7 @@ struct Caller {
 /// Whether two computers can be told each other's inner address: when both come out of the same
 /// router, or when both stand beside this server in one private network.
 fn same_network(a: IpAddr, b: IpAddr) -> bool {
-    a == b || is_private(a) && is_private(b)
+    network(a) == network(b) || is_private(a) && is_private(b)
 }
 
 fn is_private(a: IpAddr) -> bool {
@@ -112,18 +113,31 @@ fn is_private(a: IpAddr) -> bool {
 }
 
 impl Server {
-    /// Reads or makes the server's key and list of IDs in `folder`.
-    pub fn open(folder: &Path) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+    /// Reads or makes the server's key and list of IDs in `folder`. `me` is the key when it is
+    /// not kept there.
+    ///
+    /// `proxy` is for a server at a web host, where every line comes from that host: the header
+    /// that names the real caller. The host must not let callers set it themselves.
+    pub fn open(
+        folder: &Path,
+        me: Option<Identity>,
+        proxy: Option<String>,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let me = match me {
+            Some(me) => me,
+            None => registry::identity(&folder.join("server.key"))?,
+        };
         Ok(Arc::new(Self {
-            me: registry::identity(&folder.join("server.key"))?,
-            registry: Mutex::new(Registry::open(&folder.join("ids.txt"))?),
+            registry: Mutex::new(Registry::open(&folder.join("ids.txt"), me.private())?),
+            me,
             aliases: Mutex::new(Aliases::open(&folder.join("aliases.txt"))?),
             release: folder.join("release"),
             online: Mutex::default(),
             calls: Mutex::default(),
             limits: Arc::default(),
             lines: AtomicU64::new(0),
+            proxy,
         }))
     }
 
@@ -139,9 +153,13 @@ impl Server {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let Some(place) = self.limits.open(from.ip()) else {
+            let Some(mut place) = self.limits.open() else {
                 continue;
             };
+            // At a web host the caller is known only from what it says first.
+            if self.proxy.is_none() && !place.belongs_to(from.ip()) {
+                continue;
+            }
             let server = self.clone();
             // A thread that cannot start costs this line and not the server.
             thread::Builder::new()
@@ -154,8 +172,27 @@ impl Server {
         }
     }
 
-    fn serve(&self, stream: TcpStream, seen: IpAddr, place: Place) -> Result<(), Error> {
+    fn serve(
+        &self,
+        mut stream: TcpStream,
+        mut seen: IpAddr,
+        mut place: Place,
+    ) -> Result<(), Error> {
         stream.set_nodelay(true)?;
+        if web::is_web(&stream)? {
+            let Some((inside, caller)) = web::answer(stream, self.proxy.as_deref())? else {
+                return Ok(());
+            };
+            stream = inside;
+            if let Some(caller) = caller {
+                seen = caller;
+                if !place.belongs_to(caller) {
+                    return Ok(());
+                }
+            }
+        } else if self.proxy.is_some() {
+            return Err(Error::Malformed);
+        }
         let mut limited = Until::patient(&stream);
         let (key, sender, mut receiver) = accept(&mut limited, &self.me, Purpose::Server)?;
         let first = receiver.receive_up_to(SHORT, &mut limited)?;
@@ -353,6 +390,7 @@ mod tests {
         let same = |a: &str, b: &str| same_network(a.parse().unwrap(), b.parse().unwrap());
         assert!(same("100.64.0.5", "100.100.1.2"));
         assert!(same("192.168.1.2", "100.64.0.1") && same("8.8.8.8", "8.8.8.8"));
+        assert!(same("2001:db8::1", "2001:db8::2") && !same("2001:db8::1", "2001:db8:1::1"));
         assert!(!same("100.63.0.1", "100.128.0.1") && !same("8.8.8.8", "100.64.0.1"));
     }
 }

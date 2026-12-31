@@ -103,6 +103,10 @@ do not interoperate.
      a release key at build time there are no updates.
    - After "Restart" the viewer calls again until the computer is back. The password has to be
      typed again.
+   - The server also speaks WebSocket, so that a web host can run it. Its key can come from the
+     environment, and new IDs are worked out from it and the key of the computer, so that nothing
+     is lost with the disk. To do: a direct way between two networks (hole punching), so that
+     sessions do not use up the traffic of the web host.
 8. Other systems: Linux and macOS, then Android and iOS.
 
 ## Look

@@ -212,12 +212,16 @@ fn server(s: &State) -> El {
                     .w_full()
                     .gap(12.0)
                     .child(
-                        field(&s.server_line, "Server line", "name:47821#key")
-                            .key("server")
-                            .w(0.0)
-                            .grow(1.0)
-                            .on_edit(|s: &mut State| &mut s.server_line)
-                            .on_submit(|s: &mut State, _| s.save_server()),
+                        field(
+                            &s.server_line,
+                            "Server line",
+                            "name:47821#key or wss://name#key",
+                        )
+                        .key("server")
+                        .w(0.0)
+                        .grow(1.0)
+                        .on_edit(|s: &mut State| &mut s.server_line)
+                        .on_submit(|s: &mut State, _| s.save_server()),
                     )
                     .child(button("save-server", "Save", sunk(), State::save_server)),
             );

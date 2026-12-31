@@ -488,7 +488,8 @@ impl State {
         let server = ServerAddress::parse(typed);
         if server.is_none() && !typed.is_empty() {
             self.notice =
-                "That is no server line. It looks like name:47821#key, as the server prints it."
+                "That is no server line. It looks like name:47821#key or wss://name#key, as the \
+                 server prints it."
                     .into();
             return;
         }
@@ -517,7 +518,7 @@ impl State {
             let near = self.address.as_ref().ok();
             let near = near.map(|ip| SocketAddr::new(*ip, PORT));
             let online = match &self.desk {
-                Some(Desk::Own(h)) => Some(h.go_online(address.clone(), near)),
+                Some(Desk::Own(h)) => Some(h.go_online(address.clone(), near, self.alias.clone())),
                 _ => None,
             };
             Server {
@@ -861,7 +862,10 @@ impl State {
                 }
             }
             Event::Host(HostEvent::Alias(Ok(alias))) => {
-                self.alias_line = TextEdit::default();
+                // The server repeats the name on every new line, maybe while someone types here.
+                if self.alias != alias {
+                    self.alias_line = TextEdit::default();
+                }
                 if let (Some(own), false) = (&self.own, self.is_installed())
                     && let Err(e) = own.store.set_alias(alias.as_ref())
                 {
