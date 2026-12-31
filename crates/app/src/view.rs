@@ -288,7 +288,7 @@ fn keep(s: &State) -> El {
     if s.own.is_none() {
         return page;
     }
-    page.child(server(s))
+    page.child(server(s, s.may_set()))
         .children((!s.is_installed()).then(|| installing(s)))
         .child(looks(s, look))
 }
@@ -392,13 +392,22 @@ fn installing(s: &State) -> El {
         .child(row().child(placing(s, "install", "Install", State::install)))
 }
 
-fn server(s: &State) -> El {
+/// Sets the server that Bloodshare comes with.
+fn usual_server() -> El {
+    let words = "Use the Bloodshare server";
+    button("usual-server", words, Kind::Second, |s: &mut State| {
+        s.server_line = rune::TextEdit::new(crate::store::SERVER);
+        s.save_server();
+    })
+}
+
+fn server(s: &State, may_set: bool) -> El {
     let card = card().w_full().child(heading("Server"));
     let Some(server) = &s.server else {
-        if !s.may_set() {
-            return card.child(line(
-                "None is set. An administrator can set one, under \"Who may come in\".".into(),
-            ));
+        if !may_set {
+            return card
+                .child(line("None is set, so this computer has no ID.".into()))
+                .child(as_admin());
         }
         return card
             .child(line(
@@ -430,15 +439,7 @@ fn server(s: &State) -> El {
                         State::save_server,
                     )),
             )
-            .child(row().child(button(
-                "usual-server",
-                "Use the Bloodshare server",
-                Kind::Second,
-                |s: &mut State| {
-                    s.server_line = rune::TextEdit::new(crate::store::SERVER);
-                    s.save_server();
-                },
-            )));
+            .child(row().child(usual_server()));
     };
     let state = match &server.id {
         _ if s.desk.is_none() => "Used to call others. This computer cannot be called.",
@@ -455,15 +456,29 @@ fn server(s: &State) -> El {
                     .w(0.0)
                     .grow(1.0),
             )
-            .children(s.may_set().then(|| {
+            .children(may_set.then(|| {
                 button("no-server", "Remove", Kind::Plain, |s: &mut State| {
                     s.server_line = rune::TextEdit::default();
                     s.save_server();
                 })
             })),
     );
-    if !s.may_set() || server.id.is_err() {
-        return card;
+    if !may_set {
+        return card.child(as_admin());
+    }
+    if server.id.is_err() {
+        let usual = server.address.to_string() == crate::store::SERVER;
+        return card.children((!usual).then(|| {
+            col()
+                .w_full()
+                .gap(14.0)
+                .child(line(
+                    "If that server is no longer in use, take the one that Bloodshare comes with. \
+                     The ID of this computer can change with it."
+                        .into(),
+                ))
+                .child(row().child(usual_server()))
+        }));
     }
     if let Some(alias) = &s.alias {
         return card.child(
@@ -513,6 +528,24 @@ fn server(s: &State) -> El {
                 |s: &mut State| s.save_alias(s.alias_line.text.to_string()),
             )),
     )
+}
+
+/// For who may only look at the server.
+fn as_admin() -> El {
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(line(
+            "Bloodshare is installed for everyone who uses this computer, so only an administrator \
+             can change the server."
+                .into(),
+        ))
+        .child(row().child(button(
+            "become-admin",
+            "Continue as administrator",
+            Kind::Second,
+            State::become_admin,
+        )))
 }
 
 /// What has to be answered before anything else.
@@ -1000,6 +1033,46 @@ mod tests {
                 assert_eq!(rt.state.notice, "");
             }
         }
+    }
+
+    #[test]
+    fn the_server_box_says_how_to_change_a_server_that_is_gone() {
+        const GONE: &str = "10.0.0.1:47821#\
+            b74c5c2a1f9b8867b67b0676c173ca5cf06664f8c8947efca7c58a3f1d04e92d";
+        let shown = |line: Option<&str>, may_set: bool| {
+            let mut state = State::new(None, String::new());
+            state.server = line.map(|line| crate::Server {
+                online: None,
+                address: bloodshare_wire::ServerAddress::parse(line).unwrap(),
+                id: Err("It does not answer.".into()),
+            });
+            let draw: fn(&State, &mut Cx<State>) -> El = if may_set {
+                |s, cx| {
+                    theme::set(cx, Some(&s.looks));
+                    server(s, true)
+                }
+            } else {
+                |s, cx| {
+                    theme::set(cx, Some(&s.looks));
+                    server(s, false)
+                }
+            };
+            let env = Env {
+                system_dark: true,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, draw, (800.0, 600.0), env);
+            rt.frame(0.0);
+            ["become-admin", "no-server", "usual-server"].map(|key| rt.find(key).is_some())
+        };
+        assert_eq!(shown(Some(GONE), false), [true, false, false]);
+        assert_eq!(shown(Some(GONE), true), [false, true, true]);
+        assert_eq!(
+            shown(Some(crate::store::SERVER), true),
+            [false, true, false]
+        );
+        assert_eq!(shown(None, false), [true, false, false]);
+        assert_eq!(shown(None, true), [false, false, true]);
     }
 
     #[test]

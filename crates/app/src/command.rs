@@ -1,5 +1,6 @@
 //! What can be asked of this program on the command line.
 
+use crate::Place;
 use crate::agent::{self, Line, News, Order, PIPE, Word};
 use crate::install;
 use crate::store::Store;
@@ -22,7 +23,9 @@ const USAGE: &str =
        bloodshare --version
        bloodshare --help";
 
+/// Both begin with a page of the settings: who may come in, or the server.
 pub(crate) const SETTINGS: &str = "--settings";
+pub(crate) const SERVER: &str = "--server";
 pub(crate) const INSTALL: &str = "--install";
 pub(crate) const UPDATE: &str = "--update";
 
@@ -30,8 +33,7 @@ pub(crate) const UPDATE: &str = "--update";
 pub(crate) enum Command {
     Window {
         target: Option<String>,
-        /// Begin with the page on who may come in.
-        settings: bool,
+        page: Place,
     },
     Id,
     Install,
@@ -53,11 +55,15 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Option<Command> {
     Some(match words[..] {
         [] => Command::Window {
             target: None,
-            settings: false,
+            page: Place::Gate,
         },
         [SETTINGS] => Command::Window {
             target: None,
-            settings: true,
+            page: Place::Wards,
+        },
+        [SERVER] => Command::Window {
+            target: None,
+            page: Place::Keep,
         },
         ["--id"] => Command::Id,
         [INSTALL] => Command::Install,
@@ -73,7 +79,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Option<Command> {
         // An ID may be typed with its spaces.
         _ => Command::Window {
             target: Some(words.join(" ")),
-            settings: false,
+            page: Place::Gate,
         },
     })
 }
@@ -234,11 +240,15 @@ mod tests {
         let window = |t: Option<&str>| {
             Some(Command::Window {
                 target: t.map(str::to_owned),
-                settings: false,
+                page: Place::Gate,
             })
         };
         assert_eq!(read(""), window(None));
         assert_eq!(read("123 456 789"), window(Some("123 456 789")));
+        for (word, page) in [(SETTINGS, Place::Wards), (SERVER, Place::Keep)] {
+            let target = None;
+            assert_eq!(read(word), Some(Command::Window { target, page }));
+        }
         assert_eq!(read("--id"), Some(Command::Id));
         assert_eq!(read("--agent 7"), Some(Command::Agent(7)));
         assert_eq!(read("--agent x"), None);
