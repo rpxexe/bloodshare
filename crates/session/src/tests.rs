@@ -370,14 +370,36 @@ fn a_server_at_a_web_host_refuses_a_caller_that_the_host_does_not_name() {
     assert!(why.contains("500"), "{why}");
 }
 
-/// Shows that TLS works with a real web host. It gets as far as a refused WebSocket.
+/// `BLOODSHARE_TEST_SERVER` is the line of a server that runs somewhere.
 #[test]
-#[ignore = "needs the internet"]
-fn a_real_web_host_is_reached_over_tls() {
-    let me = Identity::generate().unwrap();
-    let server = ServerAddress::parse(&format!("wss://example.com#{}", me.public().hex()));
-    let why = newest(&server.unwrap(), &me).unwrap_err();
-    assert!(why.contains("the web server answered"), "{why}");
+#[ignore = "needs a server"]
+fn a_session_goes_through_a_real_server() {
+    let _screen = SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let line = std::env::var("BLOODSHARE_TEST_SERVER").unwrap();
+    let hub = Hub {
+        address: ServerAddress::parse(&line).unwrap(),
+        folder: "no such folder".into(),
+    };
+    let rig = rig();
+    let (_online, id) = rig.online(&hub, None);
+    let (viewer, seen, shown) = call(hub.address.clone(), id);
+    let request = rig.asked();
+    assert_eq!(request.address, None);
+    assert_eq!(shown.recv().unwrap(), rig.host.shared.me.public());
+    request.accept(Permissions::ALL);
+    wait(&seen, "picture", |e| matches!(e, ViewerEvent::Picture(_)));
+    let sent = std::time::Instant::now();
+    viewer.send(MOVE);
+    assert_eq!(rig.done.recv_timeout(LONG).unwrap(), MOVE);
+    println!("a movement took {:?}", sent.elapsed());
+    let (mut pictures, since) = (0, std::time::Instant::now());
+    while since.elapsed() < Duration::from_secs(5) {
+        let event = seen.recv_timeout(Duration::from_secs(5));
+        pictures += u32::from(matches!(event, Ok(ViewerEvent::Picture(_))));
+    }
+    println!("{pictures} pictures in 5 seconds");
+    rig.host.end_session();
+    wait(&seen, "end", |e| matches!(e, ViewerEvent::Ended));
 }
 
 #[test]

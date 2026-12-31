@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "bloodshare"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bloodshare-host",
  "bloodshare-session",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "bloodshare-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bloodshare-wire",
  "windows",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "bloodshare-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bloodshare-wire",
  "getrandom 0.4.4",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "bloodshare-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "bloodshare-host",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "bloodshare-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "postcard",

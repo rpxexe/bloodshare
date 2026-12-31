@@ -224,7 +224,16 @@ fn server(s: &State) -> El {
                         .on_submit(|s: &mut State, _| s.save_server()),
                     )
                     .child(button("save-server", "Save", sunk(), State::save_server)),
-            );
+            )
+            .child(row().child(button(
+                "usual-server",
+                "Use the Bloodshare server",
+                sunk(),
+                |s| {
+                    s.server_line = rune::TextEdit::new(crate::store::SERVER);
+                    s.save_server();
+                },
+            )));
     };
     let state = match &server.id {
         _ if s.desk.is_none() => "Used to call others. This computer cannot be called.",

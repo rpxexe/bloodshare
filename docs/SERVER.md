@@ -20,7 +20,7 @@ in place of `YOUR-SERVER`, and paste the line under "Server" in Bloodshare on ev
 
 ## On Render, for free
 
-Not tried on Render itself yet. The server speaks WebSocket on the same port as its own protocol, so
+The server speaks WebSocket on the same port as its own protocol, so
 a web host can run it. `Dockerfile` and `render.yaml` are ready for [Render](https://render.com).
 
 1. Make a key: `bloodshare-server --new-key`. Keep a copy in a safe place, and give it to nobody:
@@ -28,7 +28,7 @@ a web host can run it. `Dockerfile` and `render.yaml` are ready for [Render](htt
 2. At Render, choose New, Blueprint, and this repository. When it asks for `BLOODSHARE_SERVER_KEY`,
    paste the key.
 3. The log then shows a line `wss://YOUR-NAME.onrender.com#…`. Paste it under "Server" in Bloodshare
-   on every computer. It needs a version later than 0.2.0.
+   on every computer. It needs version 0.3.0 or later.
 
 What to know about the free plan:
 

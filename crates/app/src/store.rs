@@ -7,6 +7,11 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::{env, fs, io};
 
+/// The server for all who set no other. The part behind `#` is its public key. Copies of the program
+/// that are out there know no other one, so neither may change.
+pub(crate) const SERVER: &str = "wss://bloodshare-zxgy.onrender.com\
+    #b74c5c2a1f9b8867b67b0676c173ca5cf06664f8c8947efca7c58a3f1d04e92d";
+
 #[derive(Clone)]
 pub(crate) struct Store {
     folder: PathBuf,
@@ -184,11 +189,11 @@ impl Store {
         Ok(self.write("access", &hidden)?)
     }
 
-    /// `None` when there is none, or the file holds no server.
+    /// [`SERVER`] until somebody chose another one or none. `None` when the file holds no server.
     pub(crate) fn server(&self) -> io::Result<Option<ServerAddress>> {
         match fs::read_to_string(self.folder.join("server.txt")) {
             Ok(text) => Ok(ServerAddress::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ServerAddress::parse(SERVER)),
             Err(e) => Err(e),
         }
     }
@@ -268,7 +273,7 @@ mod tests {
         assert_eq!(store.adapters(a).unwrap(), macs);
         assert_eq!(store.adapters(b).unwrap(), [[0; 6]; 0]);
 
-        assert_eq!(store.server().unwrap(), None);
+        assert_eq!(store.server().unwrap().unwrap().to_string(), SERVER);
         let server = ServerAddress::parse(&format!("desk#{}", key.hex())).unwrap();
         store.set_server(Some(&server)).unwrap();
         assert_eq!(store.server().unwrap(), Some(server));
